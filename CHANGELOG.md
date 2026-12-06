@@ -5,7 +5,9 @@ All notable changes to this project are documented here. The format follows
 
 ## 1.0.0 (2026-12-06)
 
-TODO(keybump): what this release is.
+Oxbow 1.0. The code is the same as `1.0.0-rc.1`. From here, the public API and database schema follow Semantic
+Versioning: a breaking change waits for 2.0. For changes since `0.2.0-alpha.5` and load-test limits, see
+[1.0.0-rc.1](#100-rc1).
 
 **Upgrading:**
 
