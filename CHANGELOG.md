@@ -3,8 +3,6 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
 ## [1.0.0-rc.1]
 
 First release candidate for Oxbow 1.0. Applications on `0.2.0-alpha.5` can upgrade directly.

@@ -1,40 +1,215 @@
 name: Publish
 
-# Publishing uses nuget.org Trusted Publishing: the policy is bound to this repo, this file name (publish.yml) and
-# the "nuget" environment, so renaming any of them breaks publishing. No API key is stored anywhere.
+# Every push to main: pending changes in .keybump/ become a release pull request (withdrawn if they're reverted), and
+# each release merged but not yet tagged is published from the commit that made it, oldest first, then tagged and given
+# a GitHub release. Publishing uses nuget.org Trusted Publishing: the policy is bound to this repo, this file name
+# (publish.yml) and the "nuget" environment, so renaming any of them breaks publishing. No API key is stored anywhere.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: read
 
+# One at a time, none cancelled: a run replacing a queued one still finds every untagged release.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  BRANCH: keybump/release
+
 jobs:
-  publish:
+  plan:
     runs-on: ubuntu-latest
-    environment: nuget
-    permissions:
-      contents: read
-      id-token: write
+    outputs:
+      pending: ${{ steps.plan.outputs.pending }}
+      releases: ${{ steps.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Which commit made each release is read from the whole history, tags included.
+          fetch-depth: 0
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: Version from tag
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-      - run: dotnet build -c Release -p:Version=$VERSION
-      - run: dotnet test --project tests/Oxbow.Tests -c Release --no-build
-      - run: dotnet test --project tests/Oxbow.IntegrationTests -c Release --no-build
-      - run: dotnet pack -c Release --no-build -p:Version=$VERSION -o artifacts
+      - run: dotnet tool restore
+      - id: plan
+        run: |
+          if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' ! -iname 'config.md' | grep -q .; then
+            echo pending=true >> "$GITHUB_OUTPUT"
+          fi
+          # Its own line, so a failure fails the step: inside echo's arguments it would read as no releases.
+          releases=$(dotnet keybump unpublished --json)
+          echo "releases=$releases" >> "$GITHUB_OUTPUT"
+
+  release-pr:
+    needs: plan
+    if: needs.plan.outputs.pending == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      # A token of a person or an App (KEYBUMP_TOKEN) starts the pull request's checks on their own; GITHUB_TOKEN's
+      # wait for approval.
+      GH_TOKEN: ${{ secrets.KEYBUMP_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - run: dotnet tool restore
+      # Rebuilt from main, keeping the opening paragraph a person wrote, and pushed only over the branch it was read
+      # from: an edit made meanwhile loses the lease, and the rebuild starts again. A rerun, or a run main has moved
+      # past, leaves the release to the run for main's tip.
+      - name: Rebuild the release pull request
+        run: |
+          # Its own line, so an API failure fails the step rather than reading as main having moved.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
+            echo "main has moved past $GITHUB_SHA; the run for its tip rebuilds the release."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            git checkout -q --detach "$GITHUB_SHA"
+            git reset -q --hard && git clean -qfd
+            status=0
+            git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || status=$?
+            if [ "$status" -eq 0 ]; then
+              git fetch -q origin "+refs/heads/$BRANCH:refs/keybump/previous"
+              lease="refs/heads/$BRANCH:$(git rev-parse refs/keybump/previous)"
+              summary=(--summary-from refs/keybump/previous)
+            elif [ "$status" -eq 2 ]; then
+              lease="refs/heads/$BRANCH:"
+              summary=(--draft)
+            else
+              exit "$status"
+            fi
+            dotnet keybump release "${summary[@]}"
+            version=$(dotnet keybump latest)
+            git add -A
+            git commit -q -m "Release $version"
+            if git push -q --force-with-lease="$lease" origin "HEAD:refs/heads/$BRANCH"; then
+              echo "VERSION=$version" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "The release branch moved while it was rebuilt; again ($attempt of 3)."
+          done
+          exit 1
+      - name: Open or update its pull request
+        if: env.VERSION != ''
+        run: |
+          # Its own line, so an API failure fails the step rather than reading as main having moved.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
+            echo "main has moved past $GITHUB_SHA; the run for its tip updates the pull request."
+            exit 0
+          fi
+          notes=$(dotnet keybump notes "$VERSION" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/$(git rev-parse HEAD)/")
+          body=$(printf 'Write what the release is in `CHANGELOG.md`, where it says `TODO(keybump)`, then merge: publishing tests it, pushes the packages to nuget.org and tags `v%s`. A push to main rebuilds this pull request and keeps what you wrote.\n\n---\n\n%s' "$VERSION" "$notes")
+          if gh pr view "$BRANCH" --json state -q .state 2> /dev/null | grep -q OPEN; then
+            gh pr edit "$BRANCH" --title "Release $VERSION" --body "$body"
+          else
+            gh pr create --base main --head "$BRANCH" --title "Release $VERSION" --body "$body"
+          fi
+
+  # Nothing pending, as after a release merges or once its changes are reverted: a release branch left behind would be
+  # merged, or its summary kept by the next rebuild, for a release that no longer exists.
+  close-release-pr:
+    needs: plan
+    if: needs.plan.outputs.pending != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.KEYBUMP_TOKEN || github.token }}
+    steps:
+      - name: Withdraw the release pull request
+        run: |
+          # Its own line, so an API failure fails the step rather than reading as main having moved.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
+            echo "main has moved past $GITHUB_SHA; the run for its tip decides."
+            exit 0
+          fi
+          if gh pr view "$BRANCH" -R "$GITHUB_REPOSITORY" --json state -q .state 2> /dev/null | grep -q OPEN; then
+            gh pr close "$BRANCH" -R "$GITHUB_REPOSITORY" --comment "Nothing is left to release on main, so this release is withdrawn."
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" > /dev/null 2>&1; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
+          fi
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.releases != '[]' && needs.plan.outputs.releases != ''
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      # Tagging a commit whose workflows differ from main's needs Workflows write, which GITHUB_TOKEN can't have.
+      GH_TOKEN: ${{ secrets.KEYBUMP_TOKEN || github.token }}
+      RELEASES: ${{ needs.plan.outputs.releases }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      # Main's KeyBump, outside the checkout, so every release's tree is read by the same one.
+      - run: |
+          dotnet tool restore
+          version=$(dotnet tool list --local | awk '$1 == "keybump" { print $2 }')
+          dotnet tool install KeyBump --version "$version" --tool-path "$RUNNER_TEMP/keybump"
+          echo "$RUNNER_TEMP/keybump" >> "$GITHUB_PATH"
+      # Every release is built and tested before any is pushed: one that fails ships nothing, and the NuGet key, good
+      # for an hour, is asked for only once they're all packed.
+      - name: Build, test and pack each release
+        run: |
+          mkdir -p "$RUNNER_TEMP/notes"
+          for release in $(jq -c '.[]' <<< "$RELEASES"); do
+            version=$(jq -r .version <<< "$release")
+            commit=$(jq -r .commit <<< "$release")
+            echo "::group::$version from $commit"
+            git checkout -q --force "$commit"
+            git clean -qxdf
+            keybump check
+            keybump notes "$version" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/v{version}/" > "$RUNNER_TEMP/notes/$version.md"
+            test -s "$RUNNER_TEMP/notes/$version.md"
+            dotnet build -c Release -p:Version="$version"
+            dotnet test --project tests/Oxbow.Tests -c Release --no-build
+            dotnet test --project tests/Oxbow.IntegrationTests -c Release --no-build
+            dotnet pack -c Release --no-build -p:Version="$version" -o "$RUNNER_TEMP/artifacts/$version"
+            echo "::endgroup::"
+          done
       - name: NuGet login (OIDC)
         id: login
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ vars.NUGET_USER }}
-      - name: Push
-        run: >
-          dotnet nuget push "artifacts/*.nupkg"
-          --api-key "${{ steps.login.outputs.NUGET_API_KEY }}"
-          --source https://api.nuget.org/v3/index.json
-          --skip-duplicate
+      # Oldest first, and the first failure stops the rest, so no tag gets ahead of a release that didn't ship. A tag
+      # says it's on nuget.org, so it comes last; a failed push is retried by the next run (--skip-duplicate).
+      - name: Push and release each
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          for release in $(jq -c '.[]' <<< "$RELEASES"); do
+            version=$(jq -r .version <<< "$release")
+            commit=$(jq -r .commit <<< "$release")
+            dotnet nuget push "$RUNNER_TEMP/artifacts/$version/*.nupkg" --api-key "$NUGET_API_KEY" \
+              --source https://api.nuget.org/v3/index.json --skip-duplicate
+            prerelease=()
+            if [[ "$version" == *-* ]]; then
+              prerelease=(--prerelease)
+            fi
+            gh release create "v$version" --target "$commit" --title "Oxbow $version" "${prerelease[@]}" \
+              --notes-file "$RUNNER_TEMP/notes/$version.md"
+          done

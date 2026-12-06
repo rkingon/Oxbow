@@ -1,0 +1,33 @@
+name: Changelog
+
+on:
+  pull_request:
+    # A no-changelog label added or removed re-runs the check it waives.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  keybump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # check --base reads back to the pull request's merge base.
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - run: dotnet tool restore
+      - run: dotnet keybump check
+      # What release would refuse on main (a change with no bump) fails here instead.
+      - name: Release dry run
+        run: |
+          if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' ! -iname 'config.md' | grep -q .; then
+            dotnet keybump release --dry-run > /dev/null
+          fi
+      - if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+        run: dotnet keybump check --base "origin/$BASE"
+        env:
+          BASE: ${{ github.base_ref }}
