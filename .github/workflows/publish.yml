@@ -67,7 +67,9 @@ jobs:
       # past, leaves the release to the run for main's tip.
       - name: Rebuild the release pull request
         run: |
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)" != "$GITHUB_SHA" ]; then
+          # Its own line, so an API failure fails the step rather than reading as main having moved.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
             echo "main has moved past $GITHUB_SHA; the run for its tip rebuilds the release."
             exit 0
           fi
@@ -102,7 +104,9 @@ jobs:
       - name: Open or update its pull request
         if: env.VERSION != ''
         run: |
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)" != "$GITHUB_SHA" ]; then
+          # Its own line, so an API failure fails the step rather than reading as main having moved.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
             echo "main has moved past $GITHUB_SHA; the run for its tip updates the pull request."
             exit 0
           fi
@@ -128,7 +132,9 @@ jobs:
     steps:
       - name: Withdraw the release pull request
         run: |
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)" != "$GITHUB_SHA" ]; then
+          # Its own line, so an API failure fails the step rather than reading as main having moved.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" -q .object.sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
             echo "main has moved past $GITHUB_SHA; the run for its tip decides."
             exit 0
           fi
@@ -148,7 +154,8 @@ jobs:
       contents: write
       id-token: write
     env:
-      GH_TOKEN: ${{ github.token }}
+      # Tagging a commit whose workflows differ from main's needs Workflows write, which GITHUB_TOKEN can't have.
+      GH_TOKEN: ${{ secrets.KEYBUMP_TOKEN || github.token }}
       RELEASES: ${{ needs.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
