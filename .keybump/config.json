@@ -1,0 +1,5 @@
+{
+  "sections": ["Upgrading", "Added", "Changed", "Fixed", "Load qualification"],
+  "watch": ["src/**", "Directory.*.props"],
+  "pre": "rc"
+}
