@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 1.0.1 (2026-12-12)
+
+A fix to how a node starts: it processes nothing until the host has started, so a host refused as it starts has
+fetched no job. The public API and database schema are unchanged.
+
+**Upgrading:**
+
+- A hosted service that waits, as the host starts, for a job to run on the same node now waits on its own host. Wait
+  after `host.StartAsync()` returns, or from a background task an `ApplicationStarted` callback starts without
+  waiting on it.
+
+### Fixed
+- A host whose start another hosted service refuses (by throwing from its `StartAsync` or `StartedAsync`) no longer
+  fetches jobs, elects a leader or runs maintenance before it's disposed. Nodes still check the schema version as the
+  host starts, and start processing once it has started.
+
 ## 1.0.0 (2026-12-06)
 
 Oxbow 1.0. The code is the same as `1.0.0-rc.1`. From here, the public API and database schema follow Semantic
