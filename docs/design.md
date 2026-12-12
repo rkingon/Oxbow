@@ -266,7 +266,10 @@ to available. The worker only has to honor the token (or not).
 
 ## Processor
 
-All of these are internal and started by one `OxbowHostedService : IHostedService`.
+All of these are internal and started by one `OxbowHostedService : IHostedService`. It checks the schema version as the
+host starts, and starts the rest once the host has started (`IHostApplicationLifetime.ApplicationStarted`), so a host
+whose start a hosted service refuses fetches no job and runs no maintenance; nor does one whose shutdown was requested
+before then. A startup hook that waits on a job run by the same node therefore waits on its own host.
 
 **Notifier.** One dedicated connection from the data source runs `LISTEN` on `{s}.{p}insert`, `{s}.{p}control` and
 `{s}.{p}leadership`, loops on `WaitAsync`, and reconnects with backoff. Subscribers are in-process callbacks. With
