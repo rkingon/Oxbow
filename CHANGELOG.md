@@ -5,7 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## 1.0.1 (2026-12-12)
 
-TODO(keybump): what this release is.
+A fix to how a node starts: it processes nothing until the host has started, so a host refused as it starts has
+fetched no job. The public API and database schema are unchanged.
 
 **Upgrading:**
 
