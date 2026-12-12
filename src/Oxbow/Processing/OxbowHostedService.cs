@@ -8,8 +8,9 @@ using Oxbow.Internal;
 namespace Oxbow.Processing;
 
 /// <summary>
-/// Checks the schema version, then runs the notifier, one producer per queue and leader election. On stop: no new
-/// fetches, running jobs get until the host's shutdown deadline, then they're soft-stopped back to available.
+/// Checks the schema version as the host starts, then, once it has started, runs the notifier, one producer per queue
+/// and leader election. On stop: no new fetches, running jobs get until the host's shutdown deadline, then they're
+/// soft-stopped back to available.
 /// </summary>
 internal sealed class OxbowHostedService(
     OxbowRuntime runtime,
@@ -19,7 +20,8 @@ internal sealed class OxbowHostedService(
     IRetryPolicy retryPolicy,
     TimeProvider timeProvider,
     IEnumerable<DiscardHandlerRegistration> discardHandlers,
-    ILoggerFactory loggerFactory) : IHostedService, IDisposable
+    ILoggerFactory loggerFactory,
+    IHostApplicationLifetime? lifetime = null) : IHostedService, IDisposable
 {
     private static readonly TimeSpan SoftStopGrace = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan DiscardHandlerGrace = TimeSpan.FromSeconds(5);
@@ -35,7 +37,10 @@ internal sealed class OxbowHostedService(
     // Bounded and lossy: a dropped signal waits for the leader's sweep.
     private readonly Channel<string> _signalledSequences = Channel.CreateBounded<string>(
         new BoundedChannelOptions(10_000) { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
+    private readonly Lock _gate = new();
+    private CancellationTokenRegistration _onStarted;
     private Task? _stopping;
+    private bool _launched;
     private bool _disposed;
     private Task _notifierLoop = Task.CompletedTask;
     private Task _completerLoop = Task.CompletedTask;
@@ -55,66 +60,49 @@ internal sealed class OxbowHostedService(
             return;
         }
 
-        _completer = new Completer(runtime, _logger);
-        _completerLoop = Task.Run(_completer.RunAsync, CancellationToken.None);
-        _discardHooks = new DiscardHooks(runtime, discardHandlers.ToArray(), scopes, _logger);
-        _discardHooks.Start();
-        var executor = new JobExecutor(runtime, workers, scopes, retryPolicy, _completer, _discardHooks, timeProvider, _logger);
-        foreach (var (queue, queueOptions) in options.Queues)
+        if (lifetime is null)
         {
-            _producers[queue] = new Producer(queue, queueOptions, runtime, executor, timeProvider, _logger);
+            Launch();
+            return;
         }
 
-        Elector = new Elector(runtime, _logger);
-        var maintenance = new Maintenance(
-            runtime, workers, client, scopes, retryPolicy, timeProvider, TriggerFetch, _discardHooks, _logger, _signalledSequences.Reader);
-        _maintenance = maintenance;
-
-        if (!options.PollOnly)
+        // ApplicationStarted fires only once every hosted service has started, so a Host refused as it starts never
+        // fetches a job or runs maintenance. Registered outside the gate: an already-started Host launches inline.
+        var onStarted = lifetime.ApplicationStarted.Register(Launch);
+        lock (_gate)
         {
-            var notifier = new Notifier(runtime, _logger);
-            notifier.Subscribe(runtime.Sql.InsertChannel, OnInsertNotification);
-            notifier.Subscribe(runtime.Sql.ControlChannel, OnControlNotification);
-            notifier.Subscribe(runtime.Sql.LeadershipChannel, Elector.OnLeadershipNotification);
-            notifier.Subscribe(runtime.Sql.SequenceChannel, OnSequenceNotification);
-            notifier.Connected += () =>
+            if (_stopping is null && !_disposed)
             {
-                _listening.TrySetResult();
-                foreach (var producer in _producers.Values)
-                {
-                    producer.Resync();
-                }
-            };
-            _notifierLoop = Task.Run(() => notifier.RunAsync(_notifierSource.Token), CancellationToken.None);
-        }
-        else
-        {
-            _listening.TrySetResult();
+                _onStarted.Unregister();
+                _onStarted = onStarted;
+                return;
+            }
         }
 
-        foreach (var producer in _producers.Values)
-        {
-            _loops.Add(Task.Run(() => producer.RunAsync(_listening.Task, _fetchSource.Token, _workSource.Token), CancellationToken.None));
-        }
-
-        _loops.Add(Task.Run(() => Elector.RunAsync(maintenance.RunAsync, _fetchSource.Token), CancellationToken.None));
-        Log.Started(_logger, runtime.ClientId, string.Join(", ", _producers.Keys));
+        onStarted.Unregister();
     }
 
     // Graceful shutdown isn't reliable once disposal has begun. Callers can overlap (RunAsync's shutdown waiter and an
     // explicit host.StopAsync), so the first one claims the shutdown and later ones share it.
     public Task StopAsync(CancellationToken cancellationToken)
     {
-        if (_disposed)
+        Task<Task> claim;
+        Task stopping;
+        lock (_gate)
         {
-            return Task.CompletedTask;
-        }
+            if (_disposed)
+            {
+                return Task.CompletedTask;
+            }
 
-        var claim = new Task<Task>(() => StopCoreAsync(cancellationToken));
-        var stopping = claim.Unwrap();
-        if (Interlocked.CompareExchange(ref _stopping, stopping, null) is { } existing)
-        {
-            return existing;
+            if (_stopping is { } existing)
+            {
+                return existing;
+            }
+
+            claim = new Task<Task>(() => StopCoreAsync(cancellationToken));
+            stopping = _stopping = claim.Unwrap();
+            _onStarted.Unregister();
         }
 
         claim.RunSynchronously(TaskScheduler.Default);
@@ -125,15 +113,19 @@ internal sealed class OxbowHostedService(
     // in-flight stop. Cancelling keeps a never-stopped service's loops from outliving the container.
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        if (_stopping is not null)
-        {
-            return;
+            _disposed = true;
+            _onStarted.Unregister();
+            if (_stopping is not null)
+            {
+                return;
+            }
         }
 
         // Worker cancellation callbacks run inline; one throwing mustn't skip the rest or fail container disposal.
@@ -151,6 +143,65 @@ internal sealed class OxbowHostedService(
 
         _completer?.Complete();
         _discardHooks?.Cancel();
+    }
+
+    private void Launch()
+    {
+        lock (_gate)
+        {
+            if (_launched || _stopping is not null || _disposed || lifetime?.ApplicationStopping.IsCancellationRequested == true)
+            {
+                return;
+            }
+
+            _launched = true;
+            var options = runtime.Options;
+            _completer = new Completer(runtime, _logger);
+            _completerLoop = Task.Run(_completer.RunAsync, CancellationToken.None);
+            _discardHooks = new DiscardHooks(runtime, discardHandlers.ToArray(), scopes, _logger);
+            _discardHooks.Start();
+            var executor = new JobExecutor(runtime, workers, scopes, retryPolicy, _completer, _discardHooks, timeProvider, _logger);
+            foreach (var (queue, queueOptions) in options.Queues)
+            {
+                _producers[queue] = new Producer(queue, queueOptions, runtime, executor, timeProvider, _logger);
+            }
+
+            Elector = new Elector(runtime, _logger);
+            var maintenance = new Maintenance(
+                runtime, workers, client, scopes, retryPolicy, timeProvider, TriggerFetch, _discardHooks, _logger, _signalledSequences.Reader);
+            _maintenance = maintenance;
+
+            if (!options.PollOnly)
+            {
+                var notifier = new Notifier(runtime, _logger);
+                notifier.Subscribe(runtime.Sql.InsertChannel, OnInsertNotification);
+                notifier.Subscribe(runtime.Sql.ControlChannel, OnControlNotification);
+                notifier.Subscribe(runtime.Sql.LeadershipChannel, Elector.OnLeadershipNotification);
+                notifier.Subscribe(runtime.Sql.SequenceChannel, OnSequenceNotification);
+                notifier.Connected += () =>
+                {
+                    _listening.TrySetResult();
+                    foreach (var producer in _producers.Values)
+                    {
+                        producer.Resync();
+                    }
+                };
+                _notifierLoop = Task.Run(() => notifier.RunAsync(_notifierSource.Token), CancellationToken.None);
+            }
+            else
+            {
+                _listening.TrySetResult();
+            }
+
+            foreach (var producer in _producers.Values)
+            {
+                _loops.Add(Task.Run(() => producer.RunAsync(_listening.Task, _fetchSource.Token, _workSource.Token), CancellationToken.None));
+            }
+
+            _loops.Add(Task.Run(() => Elector.RunAsync(maintenance.RunAsync, _fetchSource.Token), CancellationToken.None));
+        }
+
+        Log.Started(_logger, runtime.ClientId, string.Join(", ", _producers.Keys));
     }
 
     private async Task StopCoreAsync(CancellationToken cancellationToken)
