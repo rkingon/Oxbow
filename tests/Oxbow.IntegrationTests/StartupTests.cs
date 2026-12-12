@@ -56,21 +56,54 @@ public sealed class StartupTests(PostgresFixture database)
         await AssertNothingBegunAsync(app, due.Job.Id);
     }
 
-    [Fact]
-    public async Task A_service_stopped_before_its_host_started_stays_stopped()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_service_stopped_before_its_host_started_stays_stopped(bool disposed)
     {
         var prefix = await database.CreateSchemaAsync();
         var app = await StartAsync(prefix);
         using var host = app.Host;
         var due = await app.Client.InsertAsync(new RecordArgs("due"));
         var service = OxbowOf(app);
+        var lifetime = (ApplicationLifetime)host.Services.GetRequiredService<IHostApplicationLifetime>();
 
         await service.StartAsync(CancellationToken.None);
-        await service.StopAsync(CancellationToken.None);
-        ((ApplicationLifetime)host.Services.GetRequiredService<IHostApplicationLifetime>()).NotifyStarted();
+        if (disposed)
+        {
+            service.Dispose();
+        }
+        else
+        {
+            await service.StopAsync(CancellationToken.None);
+        }
+
+        lifetime.NotifyStarted();
 
         Assert.Null(service.Elector);
         await AssertNothingBegunAsync(app, due.Job.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Periodic_only_and_poll_only_nodes_launch_once_their_host_started(bool pollOnly)
+    {
+        var prefix = await database.CreateSchemaAsync();
+        await using var app = await TestApp.StartAsync(database, prefix, o =>
+        {
+            o.PollOnly = pollOnly;
+            if (pollOnly)
+            {
+                o.Queues["default"] = new QueueOptions();
+            }
+            else
+            {
+                o.AddPeriodicJob("hourly", PeriodicSchedule.Every(TimeSpan.FromHours(1)), () => new RecordArgs("hourly"), runOnStart: true);
+            }
+        }, b => b.AddWorker<RecordArgs, RecordWorker>());
+
+        Assert.NotNull(OxbowOf(app).Elector);
     }
 
     [Fact]
