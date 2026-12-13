@@ -672,15 +672,17 @@ internal sealed class OxbowSql
                 FOR NO KEY UPDATE SKIP LOCKED)
             """;
 
+        // A heartbeat voids a rescue request itself: its now() is its transaction's start, which can predate a request
+        // made while that transaction ran, so the request's quiet_since alone wouldn't see it.
         Heartbeat = $"""
             UPDATE {job}
-            SET metadata = metadata || jsonb_build_object('oxbow:heartbeat_at', now())
+            SET metadata = (metadata - 'oxbow:rescue_requested') || jsonb_build_object('oxbow:heartbeat_at', now())
             WHERE {currentAttemptUnlessLocked}
             """;
 
         ReportProgress = $"""
             UPDATE {job}
-            SET metadata = metadata || jsonb_build_object(
+            SET metadata = (metadata - 'oxbow:rescue_requested') || jsonb_build_object(
                 'oxbow:heartbeat_at', now(),
                 'oxbow:progress', jsonb_build_object(
                     'percent', @percent::float8, 'message', @message::text, 'attempt', attempt, 'at', now()))
@@ -1294,8 +1296,10 @@ internal sealed class OxbowSql
         var request = $"{alias}.metadata -> 'oxbow:rescue_requested'";
         return $"CASE WHEN jsonb_typeof({request}) = 'object' " +
             $"AND jsonb_typeof({request} -> 'attempted_at') = 'string' AND jsonb_typeof({request} -> 'quiet_since') = 'string' " +
+            $"AND jsonb_typeof({request} -> 'at') = 'string' " +
             $"AND pg_input_is_valid({request} ->> 'attempted_at', 'timestamptz') " +
             $"AND pg_input_is_valid({request} ->> 'quiet_since', 'timestamptz') " +
+            $"AND pg_input_is_valid({request} ->> 'at', 'timestamptz') " +
             $"THEN ({request} ->> 'attempted_at')::timestamptz = {alias}.attempted_at " +
             $"AND {LastSeen(alias)} <= ({request} ->> 'quiet_since')::timestamptz ELSE false END";
     }

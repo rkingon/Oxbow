@@ -184,7 +184,10 @@ public sealed class RecordingOxbowClient : IOxbowClient
         Task.FromResult(Update(id, Retry));
 
     /// <inheritdoc/>
-    /// <remarks>Records the request as Oxbow would, judging quiet time by the client's clock. Nothing applies it.</remarks>
+    /// <remarks>
+    /// Records the request as Oxbow would, judging quiet time by the client's clock and comparing times to the tick where
+    /// Postgres compares to the microsecond. Nothing applies it.
+    /// </remarks>
     public Task<JobRow?> RequestRescueAsync(
         long id,
         DateTimeOffset attemptedAt,

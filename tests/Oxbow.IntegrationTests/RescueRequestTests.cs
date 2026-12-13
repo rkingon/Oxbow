@@ -132,6 +132,13 @@ public sealed class RescueRequestTests(PostgresFixture database)
             prefix,
             attemptedAt: "now() - interval '10 minutes'",
             metadata: """'{"oxbow:rescue_requested": {"attempted_at": "garbage", "quiet_since": 5}}'""");
+        var noRequestTime = await InsertRunningAsync(
+            prefix,
+            attemptedAt: "now() - interval '10 minutes'",
+            metadata: """
+                jsonb_build_object('oxbow:rescue_requested', jsonb_build_object(
+                    'attempted_at', now() - interval '10 minutes', 'quiet_since', now()))
+                """);
         var notAnObject = await InsertRunningAsync(
             prefix,
             attemptedAt: "now() - interval '10 minutes'",
@@ -172,7 +179,7 @@ public sealed class RescueRequestTests(PostgresFixture database)
         Assert.True(afterTimeout.Errors.Single().At - afterTimeout.AttemptedAt >= TimeSpan.FromSeconds(3.5));
 
         await Task.Delay(1_500);
-        foreach (var id in new[] { noTimeout, heardFrom, malformed, notAnObject, unrequested })
+        foreach (var id in new[] { noTimeout, heardFrom, malformed, noRequestTime, notAnObject, unrequested })
         {
             var row = (await leader.Client.GetAsync(id))!;
             Assert.Equal(JobState.Running, row.State);
@@ -222,6 +229,34 @@ public sealed class RescueRequestTests(PostgresFixture database)
         Assert.Equal(JobState.Cancelled, cancelledRow.State);
         Assert.NotNull(cancelledRow.FinalizedAt);
         Assert.Equal(JobState.Retryable, (await app.Client.GetAsync(rescued))!.State);
+    }
+
+    [Fact]
+    public async Task A_heartbeat_or_progress_report_voids_a_request_whenever_its_transaction_started()
+    {
+        var prefix = await database.CreateSchemaAsync();
+        await using var app = await TestApp.StartAsync(database, prefix,
+            o => o.Queues["default"] = new QueueOptions(), b => b.AddWorker<HoldArgs, HoldWorker>());
+        var key = Guid.NewGuid();
+        await app.Client.InsertAsync(new HoldArgs(key));
+        var (job, release) = await HoldWorker.WaitHeldAsync(key);
+        try
+        {
+            Assert.NotNull((await RequestAsync(app, job.Id, TimeSpan.FromMicroseconds(1)))!.RescueRequestedAt);
+            await job.HeartbeatAsync();
+            var afterHeartbeat = (await app.Client.GetAsync(job.Id))!;
+            Assert.NotNull(afterHeartbeat.HeartbeatAt);
+            Assert.False(afterHeartbeat.Metadata.TryGetProperty("oxbow:rescue_requested", out _));
+
+            await Task.Delay(10);
+            Assert.NotNull((await RequestAsync(app, job.Id, TimeSpan.FromMicroseconds(1)))!.RescueRequestedAt);
+            await job.ReportProgressAsync(50);
+            Assert.False((await app.Client.GetAsync(job.Id))!.Metadata.TryGetProperty("oxbow:rescue_requested", out _));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
     }
 
     private static async Task<JobRow?> RequestAsync(TestApp app, long id, TimeSpan quietFor) =>
