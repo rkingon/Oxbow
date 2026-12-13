@@ -5,7 +5,9 @@ All notable changes to this project are documented here. The format follows
 
 ## 1.2.0 (2026-12-13)
 
-TODO(keybump): what this release is.
+On-demand rescue of a stuck job: `IOxbowClient.RequestRescueAsync` asks the leader's rescuer to take a running job
+whose worker is gone now, rather than after `RescueStuckJobsAfter`, tied to the attempt the caller saw and how long it
+has been quiet. The database schema is unchanged.
 
 **Upgrading:**
 
