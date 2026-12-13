@@ -66,9 +66,36 @@ public sealed class JobRow
     /// The last heartbeat (<c>oxbow:heartbeat_at</c> in <see cref="Metadata"/>), from any attempt: compare it with
     /// <see cref="AttemptedAt"/>.
     /// </summary>
-    public DateTimeOffset? HeartbeatAt =>
-        Metadata.ValueKind == JsonValueKind.Object
-        && Metadata.TryGetProperty("oxbow:heartbeat_at", out var value)
+    public DateTimeOffset? HeartbeatAt => ReadTimestamp(Metadata, "oxbow:heartbeat_at");
+
+    /// <summary>
+    /// When a rescue was requested through <see cref="IOxbowClient.RequestRescueAsync"/>, while the request still
+    /// stands: the job is running the attempt it was made for, and nothing has been heard from that attempt since.
+    /// <see langword="null"/> otherwise, including once the rescuer has applied it.
+    /// </summary>
+    public DateTimeOffset? RescueRequestedAt
+    {
+        get
+        {
+            if (State != JobState.Running
+                || AttemptedAt is not { } attemptedAt
+                || Metadata.ValueKind != JsonValueKind.Object
+                || !Metadata.TryGetProperty("oxbow:rescue_requested", out var request)
+                || ReadTimestamp(request, "attempted_at") != attemptedAt
+                || ReadTimestamp(request, "quiet_since") is not { } quietSince
+                || ReadTimestamp(request, "at") is not { } requestedAt)
+            {
+                return null;
+            }
+
+            var lastSeen = HeartbeatAt is { } heartbeatAt && heartbeatAt > attemptedAt ? heartbeatAt : attemptedAt;
+            return lastSeen <= quietSince ? requestedAt : null;
+        }
+    }
+
+    private static DateTimeOffset? ReadTimestamp(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object
+        && element.TryGetProperty(name, out var value)
         && value.ValueKind == JsonValueKind.String
         && DateTimeOffset.TryParse(value.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at)
             ? at

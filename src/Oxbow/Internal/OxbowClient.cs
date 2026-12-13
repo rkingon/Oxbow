@@ -788,6 +788,24 @@ internal sealed partial class OxbowClient(
     public Task<JobRow?> RetryAsync(long id, CancellationToken cancellationToken = default) =>
         ThenPromoteSequenceAsync(id, () => SingleRowAsync(runtime.Sql.Retry, cancellationToken, ("id", id)), reread: true, cancellationToken);
 
+    public Task<JobRow?> RequestRescueAsync(
+        long id,
+        DateTimeOffset attemptedAt,
+        TimeSpan quietFor,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(quietFor, TimeSpan.FromMicroseconds(1));
+        return SingleRowAsync(
+            runtime.Sql.RequestRescue,
+            cancellationToken,
+            ("id", id),
+            ("attempted_at", attemptedAt.ToUniversalTime()),
+            ("quiet_us", CeilingMicroseconds(quietFor)));
+    }
+
+    /// <summary>Rounded up, so a request is never recorded for less silence than asked for.</summary>
+    internal static long CeilingMicroseconds(TimeSpan positive) => 1 + ((positive.Ticks - 1) / TimeSpan.TicksPerMicrosecond);
+
     public Task<JobRow?> DeleteAsync(long id, CancellationToken cancellationToken = default) =>
         ThenPromoteSequenceAsync(id, () => SingleRowAsync(runtime.Sql.Delete, cancellationToken, ("id", id)), reread: false, cancellationToken);
 

@@ -106,7 +106,8 @@ public async Task WorkAsync(Job<ImportCsv> job, CancellationToken cancellationTo
 - **An attempt that heartbeats is judged by its heartbeat.** The [rescuer](maintenance.md) leaves it alone, however
   long it runs, until `RescueStuckJobsAfter` (1 h) passes without one. Then it's rescued even if it has no timeout or
   its timeout hasn't elapsed, so a job that heartbeats must keep doing so: no single step may run longer than
-  `RescueStuckJobsAfter` without a heartbeat.
+  `RescueStuckJobsAfter` without a heartbeat, or longer than the `quietFor` of a
+  [requested rescue](managing-jobs.md#rescuing-a-stuck-job).
 - For work that should resume where it was after an attempt ends, see [long-running jobs](long-running-jobs.md).
 - Outside Oxbow's executor (a `Job<TArgs>` created in a unit test, or `WorkerHarness`) heartbeats do nothing and
   progress only updates `job.Progress`; `WorkResult.Progress` reports it.

@@ -19,7 +19,8 @@ internal sealed class Maintenance(
     Action<string> onQueueAvailable,
     DiscardHooks discardHooks,
     ILogger logger,
-    ChannelReader<string>? signalledSequences = null)
+    ChannelReader<string>? signalledSequences = null,
+    Func<CancellationToken, Task>? beforeRescueUpdate = null)
 {
     private const int BatchSize = 1_000;
     private static readonly TimeSpan QueueCleanerInterval = TimeSpan.FromHours(1);
@@ -240,13 +241,28 @@ internal sealed class Maintenance(
 
             if (decisions.Count > 0)
             {
+                if (beforeRescueUpdate is not null)
+                {
+                    await beforeRescueUpdate(cancellationToken).ConfigureAwait(false);
+                }
+
                 var update = runtime.DataSource.CreateCommand(runtime.Sql.RescueMany);
                 await using (update.ConfigureAwait(false))
                 {
                     update.Parameters.Add(new NpgsqlParameter<long[]>("id", decisions.Select(d => d.Job.Id).ToArray()));
+                    update.Parameters.Add(new NpgsqlParameter("attempted_at", NpgsqlDbType.Array | NpgsqlDbType.TimestampTz)
+                    {
+                        Value = decisions.Select(d => d.Job.AttemptedAt!.Value.UtcDateTime).ToArray(),
+                    });
                     update.Parameters.Add(OxbowClient.TextArray("error", decisions
                         .Select(d => JsonSerializer.Serialize(
-                            new AttemptError(now, d.Job.Attempt, "Stuck job rescued by Oxbow's rescuer.", null),
+                            new AttemptError(
+                                now,
+                                d.Job.Attempt,
+                                d.Job.RescueRequestedAt is null
+                                    ? "Stuck job rescued by Oxbow's rescuer."
+                                    : "Stuck job rescued by Oxbow's rescuer on request.",
+                                null),
                             OxbowJsonContext.Default.AttemptError))
                         .ToArray()));
                     update.Parameters.Add(new NpgsqlParameter("finalized_at", NpgsqlDbType.Array | NpgsqlDbType.TimestampTz)
@@ -259,6 +275,7 @@ internal sealed class Maintenance(
                     });
                     update.Parameters.Add(OxbowClient.TextArray("state", decisions.Select(d => JobStates.ToDb(d.State)).ToArray()));
                     update.Parameters.AddWithValue("stuck_horizon", stuckHorizon);
+                    update.Parameters.AddWithValue("now", now);
                     foreach (var row in await JobRowReader.ReadAllAsync(update, cancellationToken).ConfigureAwait(false))
                     {
                         rescued++;

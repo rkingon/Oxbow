@@ -1,6 +1,8 @@
 #nullable enable
+Oxbow.IOxbowClient.RequestRescueAsync(long id, System.DateTimeOffset attemptedAt, System.TimeSpan quietFor, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Oxbow.JobRow?>! (forwarded, contained in Oxbow.Abstractions)
 Oxbow.IOxbowProcessor
 Oxbow.IOxbowProcessor.GetStatusAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Oxbow.OxbowProcessorStatus!>
+Oxbow.JobRow.RescueRequestedAt.get -> System.DateTimeOffset? (forwarded, contained in Oxbow.Abstractions)
 Oxbow.LeaderPresence
 Oxbow.LeaderPresence.Absent = 2 -> Oxbow.LeaderPresence
 Oxbow.LeaderPresence.Present = 1 -> Oxbow.LeaderPresence
