@@ -11,3 +11,6 @@ Oxbow's hosted service follows the generic host's shutdown:
 ```csharp
 builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromMinutes(2));
 ```
+
+From the moment the host is asked to stop, [`IOxbowProcessor`](observability.md#status) reports every producer that
+hasn't faulted as `Stopped`, so a readiness check takes the node out of rotation while its jobs drain.

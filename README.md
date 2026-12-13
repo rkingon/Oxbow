@@ -20,7 +20,8 @@ A durable, Postgres-backed job queue for .NET, modeled on [River](https://riverq
 - Long-running jobs: heartbeat and progress, steps that resume where they left off, and writes fenced to the current
   attempt
 - Leader-elected maintenance: scheduler, stuck-job rescuer, cleaner
-- Insert and work middleware, OpenTelemetry-ready `ActivitySource` and `Meter`
+- Insert and work middleware, OpenTelemetry-ready `ActivitySource` and `Meter`, and a status for readiness checks:
+  whether this node's producers are running and whether the fleet has a leader
 - Args encryption at rest, per kind or for all, on ASP.NET Core Data Protection
 - **You own the migrations**, and the runtime works as a least-privilege role
 

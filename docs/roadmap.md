@@ -14,9 +14,9 @@ The core items, with schema version 2:
 
 ### Oxbow.HealthChecks
 
-`IHealthCheck`s for queue lag, stuck jobs, an elected leader, and a matching schema version. They query `{p}leader`
-and `{p}job` directly: the `oxbow.queue.depth` gauge is published only by the leader, and `IsLeader` only describes
-the local node.
+`IHealthCheck`s for queue lag, stuck jobs, this process's producers and an elected leader (from
+[`IOxbowProcessor`](observability.md#status)), and a matching schema version. Lag and stuck jobs query `{p}job`
+directly: the `oxbow.queue.depth` gauge is published only by the leader.
 
 ### Oxbow.AspNetCore
 

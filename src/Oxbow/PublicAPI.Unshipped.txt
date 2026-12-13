@@ -1,1 +1,42 @@
 #nullable enable
+Oxbow.IOxbowProcessor
+Oxbow.IOxbowProcessor.GetStatusAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Oxbow.OxbowProcessorStatus!>
+Oxbow.LeaderPresence
+Oxbow.LeaderPresence.Absent = 2 -> Oxbow.LeaderPresence
+Oxbow.LeaderPresence.Present = 1 -> Oxbow.LeaderPresence
+Oxbow.LeaderPresence.Unknown = 0 -> Oxbow.LeaderPresence
+Oxbow.OxbowProcessorStatus
+Oxbow.OxbowProcessorStatus.<Clone>$() -> Oxbow.OxbowProcessorStatus!
+Oxbow.OxbowProcessorStatus.Deconstruct(out System.Collections.Generic.IReadOnlyList<Oxbow.ProducerStatus!>! Producers, out Oxbow.LeaderPresence Leader) -> void
+Oxbow.OxbowProcessorStatus.Equals(Oxbow.OxbowProcessorStatus? other) -> bool
+Oxbow.OxbowProcessorStatus.Leader.get -> Oxbow.LeaderPresence
+Oxbow.OxbowProcessorStatus.Leader.init -> void
+Oxbow.OxbowProcessorStatus.OxbowProcessorStatus(System.Collections.Generic.IReadOnlyList<Oxbow.ProducerStatus!>! Producers, Oxbow.LeaderPresence Leader) -> void
+Oxbow.OxbowProcessorStatus.Producers.get -> System.Collections.Generic.IReadOnlyList<Oxbow.ProducerStatus!>!
+Oxbow.OxbowProcessorStatus.Producers.init -> void
+Oxbow.ProducerState
+Oxbow.ProducerState.Faulted = 3 -> Oxbow.ProducerState
+Oxbow.ProducerState.Running = 1 -> Oxbow.ProducerState
+Oxbow.ProducerState.Starting = 0 -> Oxbow.ProducerState
+Oxbow.ProducerState.Stopped = 2 -> Oxbow.ProducerState
+Oxbow.ProducerStatus
+Oxbow.ProducerStatus.<Clone>$() -> Oxbow.ProducerStatus!
+Oxbow.ProducerStatus.Deconstruct(out string! Queue, out Oxbow.ProducerState State, out System.Exception? Fault) -> void
+Oxbow.ProducerStatus.Equals(Oxbow.ProducerStatus? other) -> bool
+Oxbow.ProducerStatus.Fault.get -> System.Exception?
+Oxbow.ProducerStatus.Fault.init -> void
+Oxbow.ProducerStatus.ProducerStatus(string! Queue, Oxbow.ProducerState State, System.Exception? Fault = null) -> void
+Oxbow.ProducerStatus.Queue.get -> string!
+Oxbow.ProducerStatus.Queue.init -> void
+Oxbow.ProducerStatus.State.get -> Oxbow.ProducerState
+Oxbow.ProducerStatus.State.init -> void
+override Oxbow.OxbowProcessorStatus.Equals(object? obj) -> bool
+override Oxbow.OxbowProcessorStatus.GetHashCode() -> int
+override Oxbow.OxbowProcessorStatus.ToString() -> string!
+override Oxbow.ProducerStatus.Equals(object? obj) -> bool
+override Oxbow.ProducerStatus.GetHashCode() -> int
+override Oxbow.ProducerStatus.ToString() -> string!
+static Oxbow.OxbowProcessorStatus.operator !=(Oxbow.OxbowProcessorStatus? left, Oxbow.OxbowProcessorStatus? right) -> bool
+static Oxbow.OxbowProcessorStatus.operator ==(Oxbow.OxbowProcessorStatus? left, Oxbow.OxbowProcessorStatus? right) -> bool
+static Oxbow.ProducerStatus.operator !=(Oxbow.ProducerStatus? left, Oxbow.ProducerStatus? right) -> bool
+static Oxbow.ProducerStatus.operator ==(Oxbow.ProducerStatus? left, Oxbow.ProducerStatus? right) -> bool

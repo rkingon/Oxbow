@@ -10,8 +10,8 @@ namespace Microsoft.Extensions.DependencyInjection;
 public static class OxbowServiceCollectionExtensions
 {
     /// <summary>
-    /// Adds the Oxbow client and, if queues are configured, the processor that works them. Needs an
-    /// <c>NpgsqlDataSource</c> in DI.
+    /// Adds the Oxbow client and, if queues are configured, the processor that works them, whose status
+    /// <see cref="IOxbowProcessor"/> reports. Needs an <c>NpgsqlDataSource</c> in DI.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="configure">Configures the options.</param>
@@ -35,6 +35,8 @@ public static class OxbowServiceCollectionExtensions
         services.TryAddSingleton<OxbowClient>();
         services.TryAddSingleton<IOxbowNpgsqlClient>(sp => sp.GetRequiredService<OxbowClient>());
         services.TryAddSingleton<IOxbowClient>(sp => sp.GetRequiredService<OxbowClient>());
+        services.TryAddSingleton<OxbowProcessor>();
+        services.TryAddSingleton<IOxbowProcessor>(sp => sp.GetRequiredService<OxbowProcessor>());
         services.AddHostedService<OxbowHostedService>();
         return new OxbowBuilder(services);
     }
