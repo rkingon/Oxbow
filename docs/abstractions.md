@@ -21,7 +21,7 @@ Code that implements or mocks `IOxbowClient`, and assemblies compiled against 0.
 periodic-job members, need updating or recompiling: those members moved to `IOxbowNpgsqlClient`.
 
 `IOxbowClient` has every member that needs neither Npgsql nor the runtime: inserts, reads, cancel/retry/delete and their
-bulk forms, and queue pause/resume. The rest is on `IOxbowNpgsqlClient : IOxbowClient` in `Oxbow`: inserts on your
+bulk forms, rescue requests, and queue pause/resume. The rest is on `IOxbowNpgsqlClient : IOxbowClient` in `Oxbow`: inserts on your
 own connection and transaction, and periodic jobs. Extension methods make them callable on `IOxbowClient` too.
 
 ## Enqueue in the unit of work

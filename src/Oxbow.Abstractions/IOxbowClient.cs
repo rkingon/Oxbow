@@ -73,6 +73,32 @@ public interface IOxbowClient
     /// <returns>The job after the request, or <see langword="null"/> if it doesn't exist.</returns>
     Task<JobRow?> RetryAsync(long id, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Asks the leader's rescuer to rescue a running job now rather than after <c>RescueStuckJobsAfter</c>. The request
+    /// is recorded only if the job is running the attempt that started at <paramref name="attemptedAt"/> and nothing has
+    /// been heard from it (its start or a heartbeat) for at least <paramref name="quietFor"/>. On its next pass the
+    /// rescuer applies it if both still hold, deciding as for any stuck job: it may leave the job running (within its
+    /// worker's timeout), retry it, discard it when out of attempts, or cancel it if a cancel was requested. A heartbeat
+    /// or a new attempt voids the request. With no leader, the request waits for the next one.
+    /// </summary>
+    /// <param name="id">The job's ID.</param>
+    /// <param name="attemptedAt">
+    /// The <see cref="JobRow.AttemptedAt"/> of the attempt to rescue, compared at Postgres's microsecond precision.
+    /// </param>
+    /// <param name="quietFor">How long the attempt must have gone unheard from. At least a microsecond.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>
+    /// The job after the request, with <see cref="JobRow.RescueRequestedAt"/> set if it was recorded, or
+    /// <see langword="null"/> if it doesn't exist.
+    /// </returns>
+    /// <exception cref="NotSupportedException">The implementation predates this method.</exception>
+    Task<JobRow?> RequestRescueAsync(
+        long id,
+        DateTimeOffset attemptedAt,
+        TimeSpan quietFor,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException($"{GetType().Name} doesn't support {nameof(RequestRescueAsync)}.");
+
     /// <summary>Deletes a job unless it's running.</summary>
     /// <param name="id">The job's ID.</param>
     /// <param name="cancellationToken">A cancellation token.</param>

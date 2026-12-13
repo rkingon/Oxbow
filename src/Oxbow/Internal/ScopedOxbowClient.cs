@@ -65,6 +65,13 @@ internal sealed class ScopedOxbowClient(OxbowClient client, IServiceProvider ser
     public Task<JobRow?> RetryAsync(long id, CancellationToken cancellationToken = default) =>
         client.RetryAsync(id, cancellationToken);
 
+    public Task<JobRow?> RequestRescueAsync(
+        long id,
+        DateTimeOffset attemptedAt,
+        TimeSpan quietFor,
+        CancellationToken cancellationToken = default) =>
+        client.RequestRescueAsync(id, attemptedAt, quietFor, cancellationToken);
+
     public Task<JobRow?> DeleteAsync(long id, CancellationToken cancellationToken = default) =>
         client.DeleteAsync(id, cancellationToken);
 

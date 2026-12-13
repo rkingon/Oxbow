@@ -184,6 +184,18 @@ public sealed class RecordingOxbowClient : IOxbowClient
         Task.FromResult(Update(id, Retry));
 
     /// <inheritdoc/>
+    /// <remarks>Records the request as Oxbow would, judging quiet time by the client's clock. Nothing applies it.</remarks>
+    public Task<JobRow?> RequestRescueAsync(
+        long id,
+        DateTimeOffset attemptedAt,
+        TimeSpan quietFor,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(quietFor, TimeSpan.FromMicroseconds(1));
+        return Task.FromResult(Update(id, row => RequestRescue(row, attemptedAt, quietFor)));
+    }
+
+    /// <inheritdoc/>
     public Task<JobRow?> DeleteAsync(long id, CancellationToken cancellationToken = default)
     {
         lock (_jobs)
@@ -451,7 +463,41 @@ public sealed class RecordingOxbowClient : IOxbowClient
     private JobRow? Retry(JobRow row) =>
         row.State == JobState.Running ? null : Copy(row, JobState.Available, _timeProvider.GetUtcNow(), finalizedAt: null);
 
-    private static JobRow Copy(JobRow row, JobState state, DateTimeOffset scheduledAt, DateTimeOffset? finalizedAt) => new()
+    private JobRow? RequestRescue(JobRow row, DateTimeOffset attemptedAt, TimeSpan quietFor)
+    {
+        if (row.State != JobState.Running || row.AttemptedAt is not { } current || current != attemptedAt)
+        {
+            return null;
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        var quietSince = now - quietFor;
+        if ((row.HeartbeatAt is { } heartbeatAt && heartbeatAt > current ? heartbeatAt : current) > quietSince)
+        {
+            return null;
+        }
+
+        var metadata = JsonNode.Parse(row.Metadata.GetRawText()) as JsonObject ?? [];
+        metadata["oxbow:rescue_requested"] = new JsonObject
+        {
+            ["attempted_at"] = current.ToString("O", CultureInfo.InvariantCulture),
+            ["quiet_since"] = quietSince.ToString("O", CultureInfo.InvariantCulture),
+            ["at"] = now.ToString("O", CultureInfo.InvariantCulture),
+        };
+        return Copy(
+            row,
+            row.State,
+            row.ScheduledAt,
+            row.FinalizedAt,
+            JsonSerializer.SerializeToElement(metadata, _json.GetTypeInfo(typeof(JsonObject))));
+    }
+
+    private static JobRow Copy(
+        JobRow row,
+        JobState state,
+        DateTimeOffset scheduledAt,
+        DateTimeOffset? finalizedAt,
+        JsonElement? metadata = null) => new()
     {
         Id = row.Id,
         State = state,
@@ -466,7 +512,7 @@ public sealed class RecordingOxbowClient : IOxbowClient
         Args = row.Args,
         Errors = row.Errors,
         Kind = row.Kind,
-        Metadata = row.Metadata,
+        Metadata = metadata ?? row.Metadata,
         Queue = row.Queue,
         Tags = row.Tags,
         SequenceKey = row.SequenceKey,

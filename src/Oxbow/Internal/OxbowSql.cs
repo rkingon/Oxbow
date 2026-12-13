@@ -603,38 +603,64 @@ internal sealed class OxbowSql
             SELECT {Columns(prefix + "job")}
             FROM {job}
             WHERE state = 'running'
-              AND attempted_at < @stuck_horizon
-              AND {LastSeen(prefix + "job")} < @stuck_horizon
+              AND ((attempted_at < @stuck_horizon AND {LastSeen(prefix + "job")} < @stuck_horizon)
+                   OR {RescueRequested(prefix + "job")})
               AND id > @after_id
             ORDER BY id
             LIMIT @max
             """;
 
         // A row locked by its attempt's LockAttemptAsync transaction is left for a later pass rather than holding up the
-        // batch until that transaction ends.
+        // batch until that transaction ends. Each decision applies only to the attempt it was made for, and a cancel
+        // requested since it was made wins over it.
         RescueMany = $"""
             WITH locked AS (
-                SELECT id FROM {job} AS l
-                WHERE id = ANY(@id::bigint[])
-                  AND state = 'running'
-                  AND {LastSeen("l")} < @stuck_horizon
+                SELECT l.id FROM {job} AS l
+                WHERE l.id = ANY(@id::bigint[])
+                  AND (l.id, l.attempted_at) IN (SELECT * FROM unnest(@id::bigint[], @attempted_at::timestamptz[]))
+                  AND l.state = 'running'
+                  AND ({LastSeen("l")} < @stuck_horizon OR {RescueRequested("l")})
                 FOR NO KEY UPDATE SKIP LOCKED
             )
             UPDATE {job} AS j
             SET
                 errors = array_append(j.errors, r.error::jsonb),
-                finalized_at = r.finalized_at,
-                scheduled_at = r.scheduled_at,
-                metadata = j.metadata || jsonb_build_object(
+                finalized_at = CASE WHEN j.metadata ? 'cancel_attempted_at' THEN coalesce(r.finalized_at, @now) ELSE r.finalized_at END,
+                scheduled_at = CASE WHEN j.metadata ? 'cancel_attempted_at' THEN j.scheduled_at ELSE r.scheduled_at END,
+                metadata = (j.metadata - 'oxbow:rescue_requested') || jsonb_build_object(
                     'oxbow:rescue_count',
                     coalesce(CASE WHEN jsonb_typeof(j.metadata -> 'oxbow:rescue_count') = 'number'
                         THEN (j.metadata ->> 'oxbow:rescue_count')::int END, 0) + 1),
-                state = r.state::{state}
+                state = CASE WHEN j.metadata ? 'cancel_attempted_at' THEN 'cancelled'::{state} ELSE r.state::{state} END
             FROM unnest(@id::bigint[], @error::text[], @finalized_at::timestamptz[], @scheduled_at::timestamptz[], @state::text[])
                 AS r(id, error, finalized_at, scheduled_at, state)
             JOIN locked ON locked.id = r.id
             WHERE j.id = r.id
             RETURNING {Columns("j")}
+            """;
+
+        // Waits for a row lock rather than skipping it, and answers with the locked row, so a refusal reports the job
+        // as it is after whatever held it, not as this statement's snapshot saw it.
+        RequestRescue = $"""
+            WITH locked AS (
+                SELECT {Columns(prefix + "job")} FROM {job} WHERE id = @id FOR NO KEY UPDATE
+            ),
+            updated AS (
+                UPDATE {job} AS j
+                SET metadata = j.metadata || jsonb_build_object('oxbow:rescue_requested', jsonb_build_object(
+                    'attempted_at', j.attempted_at,
+                    'quiet_since', now() - @quiet_us::float8 * interval '1 microsecond',
+                    'at', now()))
+                FROM locked
+                WHERE j.id = locked.id
+                  AND j.state = 'running'
+                  AND j.attempted_at = @attempted_at
+                  AND {LastSeen("j")} <= now() - @quiet_us::float8 * interval '1 microsecond'
+                RETURNING {Columns("j")}
+            )
+            SELECT * FROM updated
+            UNION ALL
+            SELECT * FROM locked WHERE NOT EXISTS (SELECT 1 FROM updated)
             """;
 
         // The attempted_at guard keeps a finished, rescued or refetched attempt from writing. A locked row is skipped:
@@ -1181,6 +1207,8 @@ internal sealed class OxbowSql
 
     public string RescueMany { get; }
 
+    public string RequestRescue { get; }
+
     public string Heartbeat { get; }
 
     public string ReportProgress { get; }
@@ -1256,6 +1284,21 @@ internal sealed class OxbowSql
         $"greatest({alias}.attempted_at, CASE WHEN jsonb_typeof({alias}.metadata -> 'oxbow:heartbeat_at') = 'string' " +
         $"AND pg_input_is_valid({alias}.metadata ->> 'oxbow:heartbeat_at', 'timestamptz') " +
         $"THEN ({alias}.metadata ->> 'oxbow:heartbeat_at')::timestamptz END)";
+
+    /// <summary>
+    /// Whether a rescue request stands for the job's current attempt: made for it, and nothing heard from it since.
+    /// Every cast sits inside the CASE, which Postgres doesn't reorder, so malformed metadata reads as no request.
+    /// </summary>
+    private static string RescueRequested(string alias)
+    {
+        var request = $"{alias}.metadata -> 'oxbow:rescue_requested'";
+        return $"CASE WHEN jsonb_typeof({request}) = 'object' " +
+            $"AND jsonb_typeof({request} -> 'attempted_at') = 'string' AND jsonb_typeof({request} -> 'quiet_since') = 'string' " +
+            $"AND pg_input_is_valid({request} ->> 'attempted_at', 'timestamptz') " +
+            $"AND pg_input_is_valid({request} ->> 'quiet_since', 'timestamptz') " +
+            $"THEN ({request} ->> 'attempted_at')::timestamptz = {alias}.attempted_at " +
+            $"AND {LastSeen(alias)} <= ({request} ->> 'quiet_since')::timestamptz ELSE false END";
+    }
 
     public string PeriodicJobUpsert { get; }
 
