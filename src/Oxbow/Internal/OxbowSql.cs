@@ -728,6 +728,8 @@ internal sealed class OxbowSql
             RETURNING elected_at
             """;
 
+        LeaderRemaining = $"SELECT extract(epoch FROM expires_at - now())::float8 FROM {leader}";
+
         LeaderAttemptReelect = $"""
             UPDATE {leader}
             SET expires_at = now() + make_interval(secs => @ttl)
@@ -1201,6 +1203,8 @@ internal sealed class OxbowSql
     public string LeaderDeleteExpired { get; }
 
     public string LeaderAttemptElect { get; }
+
+    public string LeaderRemaining { get; }
 
     public string LeaderAttemptReelect { get; }
 

@@ -82,6 +82,9 @@ public sealed class StartupTests(PostgresFixture database)
 
         Assert.Null(service.Elector);
         await AssertNothingBegunAsync(app, due.Job.Id);
+        var status = await host.Services.GetRequiredService<IOxbowProcessor>().GetStatusAsync();
+        Assert.Equal(new ProducerStatus("default", ProducerState.Stopped), status.Producers.Single());
+        Assert.Equal(LeaderPresence.Unknown, status.Leader);
     }
 
     [Theory]

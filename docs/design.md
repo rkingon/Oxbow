@@ -271,6 +271,10 @@ host starts, and starts the rest once the host has started (`IHostApplicationLif
 whose start a hosted service refuses fetches no job and runs no maintenance; nor does one whose shutdown was requested
 before then. A startup hook that waits on a job run by the same node therefore waits on its own host.
 
+`IOxbowProcessor` reports what it launched: each producer's lifecycle, and whether the leader's lease is held by any
+node, as described in [observability](observability.md#status). A producer that ends on an unexpected exception is
+recorded as faulted rather than failing the host's stop, and its polls stop with it.
+
 **Notifier.** One dedicated connection from the data source runs `LISTEN` on `{s}.{p}insert`, `{s}.{p}control` and
 `{s}.{p}leadership`, loops on `WaitAsync`, and reconnects with backoff. Subscribers are in-process callbacks. With
 `o.PollOnly = true` (for PgBouncer in transaction mode), there's no notifier and everything falls back to the poll loops.

@@ -55,6 +55,9 @@ internal static partial class Log
     [LoggerMessage(17, LogLevel.Warning, "GetNextRetry failed for job {JobId}. Using the configured retry policy.")]
     public static partial void WorkerRetryFailed(ILogger logger, Exception exception, long jobId);
 
+    [LoggerMessage(18, LogLevel.Critical, "The producer for queue '{Queue}' stopped on an unexpected exception; this node works the queue no more until it restarts.")]
+    public static partial void ProducerFaulted(ILogger logger, Exception exception, string queue);
+
     [LoggerMessage(40, LogLevel.Error, "Finishing batch {BatchId} failed; retrying on the next pass.")]
     public static partial void BatchFinishFailed(ILogger logger, Exception exception, long batchId);
 

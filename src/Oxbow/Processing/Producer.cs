@@ -31,6 +31,8 @@ internal sealed class Producer(
     private readonly ConcurrentDictionary<long, RunningJob> _active = new();
     private readonly ConcurrentDictionary<long, DateTimeOffset> _pendingCancels = new();
     private volatile bool _paused;
+    private volatile bool _fetching;
+    private volatile Exception? _fault;
 
     // A database read of the pause applies only if no notification arrived while it ran and no read issued after it
     // has applied, so neither a notification nor a reconnect's resync is undone by an older read.
@@ -53,6 +55,33 @@ internal sealed class Producer(
     public string Queue => queue;
 
     public int ActiveCount => _active.Count;
+
+    /// <summary>Whether its first queue upsert succeeded, so its fetch loop is live.</summary>
+    public bool Fetching => _fetching;
+
+    /// <summary>What ended its run, if an unexpected exception did.</summary>
+    public Exception? Fault => _fault;
+
+    internal Task Polls { get; private set; } = Task.CompletedTask;
+
+    /// <summary>
+    /// Runs it, recording an unexpected exception as its fault instead of throwing, so stopping the rest goes on.
+    /// </summary>
+    public async Task RunRecordingFaultAsync(Task listening, CancellationToken fetchToken, CancellationToken workToken)
+    {
+        try
+        {
+            await RunAsync(listening, fetchToken, workToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (fetchToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _fault = ex;
+            Log.ProducerFaulted(logger, ex, queue);
+        }
+    }
 
     public void TriggerFetch() => _wake.Writer.TryWrite(true);
 
@@ -114,22 +143,23 @@ internal sealed class Producer(
             }
 
             await ExecuteWithRetryAsync(ct => RefreshPausedAsync(UpsertQueueAsync, ct), fetchToken).ConfigureAwait(false);
+            _fetching = true;
         }
         catch (OperationCanceledException) when (fetchToken.IsCancellationRequested)
         {
             return;
         }
 
+        using var rateTimer = _limits is { Rated: true }
+            ? timeProvider.CreateTimer(_ => TriggerFetch(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan)
+            : null;
+
         using var pollSource = CancellationTokenSource.CreateLinkedTokenSource(fetchToken);
-        var polls = Task.WhenAll(
+        Polls = Task.WhenAll(
             EveryAsync(runtime.Options.FetchPollInterval, _ => { TriggerFetch(); return Task.CompletedTask; }, pollSource.Token),
             EveryAsync(SettingsPollInterval, ct => RefreshPausedAsync(ReadPausedAsync, ct), pollSource.Token),
             EveryAsync(CancelPollInterval, PollCancellationsAsync, pollSource.Token),
             EveryAsync(QueueRefreshInterval, ct => RefreshPausedAsync(UpsertQueueAsync, ct), pollSource.Token));
-
-        using var rateTimer = _limits is { Rated: true }
-            ? timeProvider.CreateTimer(_ => TriggerFetch(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan)
-            : null;
 
         TriggerFetch();
         var lastFetch = DateTimeOffset.MinValue;
@@ -216,9 +246,12 @@ internal sealed class Producer(
         catch (OperationCanceledException) when (fetchToken.IsCancellationRequested)
         {
         }
-
-        await pollSource.CancelAsync().ConfigureAwait(false);
-        await polls.ConfigureAwait(false);
+        finally
+        {
+            // A fault mustn't leave the polls refreshing the queue's row for a producer that no longer fetches.
+            await pollSource.CancelAsync().ConfigureAwait(false);
+            await Polls.ConfigureAwait(false);
+        }
     }
 
     private void ScheduleRateWake(ITimer? timer, LimitedFetch fetch)

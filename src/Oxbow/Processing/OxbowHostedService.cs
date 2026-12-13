@@ -20,6 +20,7 @@ internal sealed class OxbowHostedService(
     IRetryPolicy retryPolicy,
     TimeProvider timeProvider,
     IEnumerable<DiscardHandlerRegistration> discardHandlers,
+    OxbowProcessor processor,
     ILoggerFactory loggerFactory,
     IHostApplicationLifetime? lifetime = null) : IHostedService, IDisposable
 {
@@ -49,6 +50,8 @@ internal sealed class OxbowHostedService(
     private DiscardHooks? _discardHooks;
 
     internal Elector? Elector { get; private set; }
+
+    internal IReadOnlyDictionary<string, Producer> Producers => _producers;
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -103,6 +106,7 @@ internal sealed class OxbowHostedService(
             claim = new Task<Task>(() => StopCoreAsync(cancellationToken));
             stopping = _stopping = claim.Unwrap();
             _onStarted.Unregister();
+            processor.Stopping();
         }
 
         claim.RunSynchronously(TaskScheduler.Default);
@@ -122,6 +126,7 @@ internal sealed class OxbowHostedService(
 
             _disposed = true;
             _onStarted.Unregister();
+            processor.Stopping();
             if (_stopping is not null)
             {
                 return;
@@ -195,8 +200,10 @@ internal sealed class OxbowHostedService(
 
             foreach (var producer in _producers.Values)
             {
-                _loops.Add(Task.Run(() => producer.RunAsync(_listening.Task, _fetchSource.Token, _workSource.Token), CancellationToken.None));
+                _loops.Add(Task.Run(() => producer.RunRecordingFaultAsync(_listening.Task, _fetchSource.Token, _workSource.Token), CancellationToken.None));
             }
+
+            processor.Launched(_producers, Elector);
 
             _loops.Add(Task.Run(() => Elector.RunAsync(maintenance.RunAsync, _fetchSource.Token), CancellationToken.None));
         }

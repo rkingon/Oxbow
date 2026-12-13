@@ -5,6 +5,10 @@ follower tries to insert the single leader row (deleting it first if expired); t
 with a 15-second TTL, and stops trusting its leadership a second before it could have expired. A leader that stops
 cleanly deletes the row and NOTIFYs, so another node takes over within milliseconds rather than waiting for the TTL.
 
+`IsLeader` describes only the local node. Whether the fleet has a leader at all is `Leader` in
+[`IOxbowProcessor.GetStatusAsync`](observability.md#status): `Present` on followers too, `Absent` once no node holds the
+lease and none has taken it over within a handoff.
+
 The leader runs:
 
 | Service | Every | Does |
