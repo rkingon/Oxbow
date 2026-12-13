@@ -80,6 +80,7 @@ internal sealed class Elector(OxbowRuntime runtime, ILogger logger)
         var notification = JsonSerializer.Deserialize(payload, OxbowJsonContext.Default.ControlPayload);
         if (notification?.Action == "resigned")
         {
+            Released();
             _wake.Writer.TryWrite(true);
         }
     }
@@ -182,6 +183,7 @@ internal sealed class Elector(OxbowRuntime runtime, ILogger logger)
         if (cancellationToken.IsCancellationRequested)
         {
             await ResignAsync(electedAt).ConfigureAwait(false);
+            Released();
         }
     }
 
@@ -199,8 +201,9 @@ internal sealed class Elector(OxbowRuntime runtime, ILogger logger)
     }
 
     /// <summary>
-    /// When this node was elected, if it was, and how long the lease it now holds or found held has left, measured from
-    /// the transaction's start; null if the lease was released before it could be read.
+    /// When this node was elected, if it was, and how long the lease it now holds or found held has left (as read, which
+    /// is after the attempt started, so the deadline it gives errs early); null if the lease was released before it
+    /// could be read.
     /// </summary>
     private async Task<(DateTimeOffset? ElectedAt, TimeSpan? Held)> AttemptElectAsync(CancellationToken cancellationToken)
     {
@@ -273,6 +276,9 @@ internal sealed class Elector(OxbowRuntime runtime, ILogger logger)
             Log.ElectionFailed(logger, ex);
         }
     }
+
+    // A resigned lease is no longer held: the handoff grace runs from now, not from when it would have expired.
+    private void Released() => Interlocked.Exchange(ref _heldUntil, Stopwatch.GetTimestamp());
 
     private void Extend(long heldUntil)
     {

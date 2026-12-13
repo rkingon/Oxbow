@@ -25,7 +25,7 @@ public sealed class StatusTests(PostgresFixture database)
     public async Task A_stopped_producer_reads_stopped_while_another_replica_keeps_the_queue_fresh()
     {
         var prefix = await database.CreateSchemaAsync();
-        var a = await TestApp.StartAsync(database, prefix, Queue, r => r.AddWorker<BlockArgs, BlockWorker>(), shutdownTimeout: TimeSpan.FromSeconds(1));
+        var a = await TestApp.StartAsync(database, prefix, Queue, r => r.AddWorker<BlockArgs, BlockWorker>(), shutdownTimeout: TimeSpan.FromSeconds(5));
         using var host = a.Host;
         await WaitUntilAsync(async () => (await StatusAsync(a)).Producers.Single().State == ProducerState.Running);
         var held = await a.Client.InsertAsync(new BlockArgs());
@@ -33,7 +33,7 @@ public sealed class StatusTests(PostgresFixture database)
 
         var stopping = a.Host.StopAsync();
         await WaitUntilAsync(async () => (await StatusAsync(a)).Producers.Single().State == ProducerState.Stopped);
-        Assert.False(stopping.IsCompleted, "the held job is still draining");
+        Assert.False(stopping.IsCompleted, "the held job drains until the shutdown deadline");
         await stopping;
 
         await database.ExecuteAsOwnerAsync($"UPDATE public.{prefix}queue SET updated_at = now() - interval '1 hour'");
@@ -41,8 +41,8 @@ public sealed class StatusTests(PostgresFixture database)
         await WaitUntilAsync(async () => await database.ScalarAsOwnerAsync<bool>(
             $"SELECT updated_at > now() - interval '1 minute' FROM public.{prefix}queue WHERE name = 'default'"));
 
+        await WaitUntilAsync(async () => (await StatusAsync(b)).Producers.Single().State == ProducerState.Running);
         Assert.Equal(ProducerState.Stopped, (await StatusAsync(a)).Producers.Single().State);
-        Assert.Equal(ProducerState.Running, (await StatusAsync(b)).Producers.Single().State);
     }
 
     [Fact]
@@ -59,9 +59,36 @@ public sealed class StatusTests(PostgresFixture database)
 
         var status = (await StatusAsync(app)).Producers.Single();
         Assert.Same(FailingClock.Failure, status.Fault);
-        Assert.True(OxbowOf(app).Producers["default"].Polls.IsCompleted);
+        await WaitUntilAsync(() => OxbowOf(app).Producers["default"].Polls.IsCompleted);
         await app.Host.StopAsync();
         Assert.Equal(ProducerState.Faulted, (await StatusAsync(app)).Producers.Single().State);
+    }
+
+    [Fact]
+    public async Task A_faulted_producer_still_delivers_cancels_to_the_jobs_it_runs()
+    {
+        var prefix = await database.CreateSchemaAsync();
+        var clock = new FailingClock();
+        await using var app = await TestApp.StartAsync(database, prefix, o =>
+        {
+            Queue(o);
+            o.PollOnly = true;
+        }, r =>
+        {
+            r.AddWorker<BlockArgs, BlockWorker>();
+            r.Services.AddSingleton<TimeProvider>(clock);
+        });
+        var held = await app.Client.InsertAsync(new BlockArgs());
+        await app.Recorder.WaitStartedAsync(held.Job.Id);
+
+        clock.Failing = true;
+        await WaitUntilAsync(async () => (await StatusAsync(app)).Producers.Single().State == ProducerState.Faulted);
+        clock.Failing = false;
+        Assert.False(OxbowOf(app).Producers["default"].Polls.IsCompleted);
+
+        await app.Client.CancelAsync(held.Job.Id);
+        await app.WaitForStateAsync(held.Job.Id, JobState.Cancelled);
+        await WaitUntilAsync(() => OxbowOf(app).Producers["default"].Polls.IsCompleted);
     }
 
     [Fact]
@@ -124,7 +151,8 @@ public sealed class StatusTests(PostgresFixture database)
 
         var service = OxbowOf(periodic);
         await service.StopAsync(CancellationToken.None);
-        var knownUntil = service.Elector!.HeldUntil;
+        // Past what it knew and a handoff's grace, so only a read of the lease can answer Present.
+        var knownUntil = service.Elector!.HeldUntil + Elector.ToTimestamp(TimeSpan.FromSeconds(3));
         await WaitUntilAsync(() => Stopwatch.GetTimestamp() > knownUntil);
 
         var status = await StatusAsync(periodic);

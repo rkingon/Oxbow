@@ -728,7 +728,8 @@ internal sealed class OxbowSql
             RETURNING elected_at
             """;
 
-        LeaderRemaining = $"SELECT extract(epoch FROM expires_at - now())::float8 FROM {leader}";
+        // clock_timestamp(), not now(): a caller's long-open transaction mustn't make a lapsed lease look current.
+        LeaderRemaining = $"SELECT extract(epoch FROM expires_at - clock_timestamp())::float8 FROM {leader}";
 
         LeaderAttemptReelect = $"""
             UPDATE {leader}

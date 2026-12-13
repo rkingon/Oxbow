@@ -43,12 +43,15 @@ public enum ProducerState
     Running,
 
     /// <summary>
-    /// The host is stopping or has stopped (from its <c>ApplicationStopping</c>, or Oxbow's own stop or disposal):
-    /// it fetches no more, while running jobs finish.
+    /// The host has been asked to stop (from its <c>ApplicationStopping</c>, or Oxbow's own stop or disposal). Oxbow
+    /// stops fetching once its own stop begins, and running jobs finish.
     /// </summary>
     Stopped,
 
-    /// <summary>It ended on an unexpected exception and fetches no more until the process restarts.</summary>
+    /// <summary>
+    /// Its fetch loop ended on an unexpected exception: it fetches no more until the process restarts, while the jobs
+    /// it was running finish and still receive cancels.
+    /// </summary>
     Faulted,
 }
 

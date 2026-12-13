@@ -11,4 +11,5 @@ bump: minor
 
 ## Fixed
 - A producer whose fetch loop ends on an unexpected exception is logged as critical and no longer makes the host's stop
-  throw before running jobs have drained, and its background polls, including the queue row's refresh, stop with it.
+  throw before running jobs have drained. Its queue row's refresh stops with it, while the jobs it's still running keep
+  receiving cancels until they finish.

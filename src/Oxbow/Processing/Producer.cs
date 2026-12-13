@@ -34,6 +34,9 @@ internal sealed class Producer(
     private volatile bool _fetching;
     private volatile Exception? _fault;
 
+    // Its fetch loop has ended, so no fetch can claim a pending cancel, and nothing would evict one.
+    private volatile bool _ended;
+
     // A database read of the pause applies only if no notification arrived while it ran and no read issued after it
     // has applied, so neither a notification nor a reconnect's resync is undone by an older read.
     private readonly Lock _pauseLock = new();
@@ -59,29 +62,10 @@ internal sealed class Producer(
     /// <summary>Whether its first queue upsert succeeded, so its fetch loop is live.</summary>
     public bool Fetching => _fetching;
 
-    /// <summary>What ended its run, if an unexpected exception did.</summary>
+    /// <summary>What ended its fetch loop, if an unexpected exception did: recorded rather than thrown, so stopping the rest goes on.</summary>
     public Exception? Fault => _fault;
 
     internal Task Polls { get; private set; } = Task.CompletedTask;
-
-    /// <summary>
-    /// Runs it, recording an unexpected exception as its fault instead of throwing, so stopping the rest goes on.
-    /// </summary>
-    public async Task RunRecordingFaultAsync(Task listening, CancellationToken fetchToken, CancellationToken workToken)
-    {
-        try
-        {
-            await RunAsync(listening, fetchToken, workToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (fetchToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            _fault = ex;
-            Log.ProducerFaulted(logger, ex, queue);
-        }
-    }
 
     public void TriggerFetch() => _wake.Writer.TryWrite(true);
 
@@ -112,7 +96,7 @@ internal sealed class Producer(
         {
             running.Cancel();
         }
-        else
+        else if (!_ended)
         {
             // The cancel can arrive while the job is being fetched; apply it once the job starts.
             _pendingCancels[jobId] = timeProvider.GetUtcNow();
@@ -155,10 +139,11 @@ internal sealed class Producer(
             : null;
 
         using var pollSource = CancellationTokenSource.CreateLinkedTokenSource(fetchToken);
+        using var cancelPollSource = CancellationTokenSource.CreateLinkedTokenSource(fetchToken);
         Polls = Task.WhenAll(
             EveryAsync(runtime.Options.FetchPollInterval, _ => { TriggerFetch(); return Task.CompletedTask; }, pollSource.Token),
             EveryAsync(SettingsPollInterval, ct => RefreshPausedAsync(ReadPausedAsync, ct), pollSource.Token),
-            EveryAsync(CancelPollInterval, PollCancellationsAsync, pollSource.Token),
+            EveryAsync(CancelPollInterval, PollCancellationsAsync, cancelPollSource.Token),
             EveryAsync(QueueRefreshInterval, ct => RefreshPausedAsync(UpsertQueueAsync, ct), pollSource.Token));
 
         TriggerFetch();
@@ -246,10 +231,28 @@ internal sealed class Producer(
         catch (OperationCanceledException) when (fetchToken.IsCancellationRequested)
         {
         }
+        catch (Exception ex)
+        {
+            _fault = ex;
+            Log.ProducerFaulted(logger, ex, queue);
+        }
         finally
         {
-            // A fault mustn't leave the polls refreshing the queue's row for a producer that no longer fetches.
+            _ended = true;
+            _pendingCancels.Clear();
+
+            // A faulted producer no longer fetches, so its queue's row mustn't look worked, but the jobs it still runs
+            // keep receiving cancels until they finish or the host stops.
             await pollSource.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await WhenIdleAsync().WaitAsync(fetchToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (fetchToken.IsCancellationRequested)
+            {
+            }
+
+            await cancelPollSource.CancelAsync().ConfigureAwait(false);
             await Polls.ConfigureAwait(false);
         }
     }

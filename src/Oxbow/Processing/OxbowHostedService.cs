@@ -200,7 +200,7 @@ internal sealed class OxbowHostedService(
 
             foreach (var producer in _producers.Values)
             {
-                _loops.Add(Task.Run(() => producer.RunRecordingFaultAsync(_listening.Task, _fetchSource.Token, _workSource.Token), CancellationToken.None));
+                _loops.Add(Task.Run(() => producer.RunAsync(_listening.Task, _fetchSource.Token, _workSource.Token), CancellationToken.None));
             }
 
             processor.Launched(_producers, Elector);
