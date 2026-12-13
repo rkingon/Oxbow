@@ -5,7 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## 1.1.0 (2026-12-13)
 
-TODO(keybump): what this release is.
+A status for readiness checks: whether this node's producers are running, and whether the fleet has a leader,
+without the check reading Oxbow's tables or knowing its timings. The database schema is unchanged.
 
 ### Added
 - `IOxbowProcessor.GetStatusAsync()`, registered by `AddOxbow`, for readiness checks: each of this process's producers
