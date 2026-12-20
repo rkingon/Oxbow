@@ -11,7 +11,7 @@ var job = await oxbow.CancelAsync(jobId);
   anyway, it ends `completed`. The worker decides.
 - Without LISTEN/NOTIFY (`PollOnly`), or if the notification is missed, each node also polls for cancel requests on
   its running jobs (every minute, or every 2 seconds in poll-only mode). A node that's shutting down keeps checking
-  them, on notification and whenever its listener reconnects, until its jobs have finished.
+  them until its jobs have finished.
 - The notification is only a prompt to read the row: what cancels a job is `cancel_attempted_at` on its row, so the
   roles that may cancel a job are the roles that may update it. Postgres checks no permission on NOTIFY, so a
   notification from any role that can connect, naming a job whose row requests no cancel, cancels nothing.

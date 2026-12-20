@@ -229,6 +229,7 @@ internal sealed class OxbowHostedService(
 
         // Every job fetched is now registered, so this sees any an earlier sweep missed.
         _cancelHints.RequestSweep();
+        var drainSweeps = runtime.Options.PollOnly ? Task.CompletedTask : SweepWhileDrainingAsync(_notifierSource.Token);
 
         var idle = Task.WhenAll(_producers.Values.Select(p => p.WhenIdleAsync()));
         try
@@ -259,6 +260,7 @@ internal sealed class OxbowHostedService(
         await _notifierSource.CancelAsync().ConfigureAwait(false);
         await _notifierLoop.ConfigureAwait(false);
         await _cancelCheckLoop.ConfigureAwait(false);
+        await drainSweeps.ConfigureAwait(false);
     }
 
     private async Task CheckSchemaVersionAsync(CancellationToken cancellationToken)
@@ -349,6 +351,18 @@ internal sealed class OxbowHostedService(
                 }
 
                 break;
+        }
+    }
+
+    // Stands in for the producers' cancel polls, which stop with fetching, for a cancel whose notification was checked
+    // before its row committed.
+    private async Task SweepWhileDrainingAsync(CancellationToken cancellationToken)
+    {
+        var interval = Producer.CancelPollIntervalFor(runtime.Options);
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            await Backoff.DelayAsync(Backoff.Jitter(interval), cancellationToken).ConfigureAwait(false);
+            _cancelHints.RequestSweep();
         }
     }
 

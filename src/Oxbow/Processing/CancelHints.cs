@@ -33,17 +33,19 @@ internal sealed class CancelHints
     /// <summary>The next IDs to check, about <see cref="MaxBatch"/> at most; empty when there's nothing to check.</summary>
     public long[] TakeBatch(Func<IEnumerable<long>> runningJobIds)
     {
-        if (Interlocked.Exchange(ref _sweepRequested, 0) == 1)
+        // A sweep requested during another starts once that one is through, so repeated requests can't keep it from
+        // reaching the jobs at its end.
+        if (_sweep.Count == 0 && Interlocked.Exchange(ref _sweepRequested, 0) == 1)
         {
-            _sweep.Clear();
             foreach (var id in runningJobIds())
             {
                 _sweep.Enqueue(id);
             }
         }
 
+        // Half the batch at most, so hints aren't held up behind a long sweep.
         var batch = new HashSet<long>();
-        while (batch.Count < MaxBatch && _sweep.TryDequeue(out var id))
+        while (batch.Count < MaxBatch / 2 && _sweep.TryDequeue(out var id))
         {
             batch.Add(id);
         }

@@ -294,8 +294,10 @@ internal sealed class Producer(
     private TimeSpan SettingsPollInterval =>
         runtime.Options.SettingsPollInterval ?? (runtime.Options.PollOnly ? TimeSpan.FromSeconds(2) : TimeSpan.FromSeconds(30));
 
-    private TimeSpan CancelPollInterval =>
-        runtime.Options.CancelPollInterval ?? (runtime.Options.PollOnly ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(1));
+    private TimeSpan CancelPollInterval => CancelPollIntervalFor(runtime.Options);
+
+    internal static TimeSpan CancelPollIntervalFor(OxbowOptions options) =>
+        options.CancelPollInterval ?? (options.PollOnly ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(1));
 
     /// <summary>Re-reads the pause if a resync was requested; false if the read failed, leaving it requested.</summary>
     private async Task<bool> ResyncAsync(CancellationToken cancellationToken)

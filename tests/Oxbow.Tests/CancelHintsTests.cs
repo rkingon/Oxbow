@@ -45,6 +45,32 @@ public sealed class CancelHintsTests
     }
 
     [Fact]
+    public void Repeated_sweeps_still_reach_every_running_job()
+    {
+        var hints = new CancelHints();
+        long[] running = [.. Enumerable.Range(0, 2_500).Select(id => (long)id)];
+        var seen = new HashSet<long>();
+        hints.RequestSweep();
+        for (var i = 0; i < 10 && seen.Count < running.Length; i++)
+        {
+            seen.UnionWith(hints.TakeBatch(() => running));
+            hints.RequestSweep();
+        }
+
+        Assert.Equal(running.Length, seen.Count);
+    }
+
+    [Fact]
+    public void A_long_sweep_leaves_room_for_hints()
+    {
+        var hints = new CancelHints();
+        hints.RequestSweep();
+        hints.Add([-1]);
+
+        Assert.Contains(-1, hints.TakeBatch(() => Enumerable.Range(0, 2_500).Select(id => (long)id)));
+    }
+
+    [Fact]
     public void A_batch_is_bounded()
     {
         var hints = new CancelHints();

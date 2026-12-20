@@ -243,6 +243,7 @@ public sealed class ControlNotificationTests(PostgresFixture database)
             await app.Recorder.WaitStartedAsync(result.Job.Id);
             var listener = await WaitForListenerAsync(app);
 
+            var started = DateTime.UtcNow;
             var stopping = app.Host.StopAsync();
             await WaitUntilAsync(() => Service(app).Producers["default"].Polls.IsCompleted);
             await using (var kill = app.DataSource.CreateCommand("SELECT pg_terminate_backend(@pid)"))
@@ -260,7 +261,55 @@ public sealed class ControlNotificationTests(PostgresFixture database)
 
             // Still no listener, so only the sweep on reconnecting can find the request.
             Assert.Null(await FindListenerAsync(app));
+            await stopping;
+            Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(8), "The job was soft-stopped at the deadline rather than cancelled.");
+
+            await using var reader = await TestApp.StartAsync(database, prefix);
+            Assert.Equal(JobState.Cancelled, (await reader.Client.GetAsync(result.Job.Id))!.State);
+        }
+        finally
+        {
+            app.Host.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task A_cancel_notified_before_its_row_commits_during_drain_is_applied_before_the_deadline()
+    {
+        var prefix = await database.CreateSchemaAsync();
+        var app = await TestApp.StartAsync(database, prefix, o =>
+        {
+            o.Queues["default"] = new QueueOptions();
+            o.CancelPollInterval = TimeSpan.FromSeconds(1);
+        }, b => b.AddWorker<BlockArgs, BlockWorker>(), shutdownTimeout: TimeSpan.FromSeconds(10));
+        try
+        {
+            var result = await app.Client.InsertAsync(new BlockArgs());
+            await app.Recorder.WaitStartedAsync(result.Job.Id);
+
+            var service = Service(app);
+            var beforeStop = service.CancelChecks;
             var started = DateTime.UtcNow;
+            var stopping = app.Host.StopAsync();
+
+            // The sweep as fetching ends, so the check awaited below is the notification's.
+            await WaitUntilAsync(() => service.CancelChecks > beforeStop);
+
+            await using var owner = new NpgsqlConnection(database.OwnerConnectionString);
+            await owner.OpenAsync();
+            await using var transaction = await owner.BeginTransactionAsync();
+            await using (var request = new NpgsqlCommand(
+                $"UPDATE {prefix}job SET metadata = jsonb_set(metadata, '{{cancel_attempted_at}}', to_jsonb(now())) WHERE id = {result.Job.Id}",
+                owner, transaction))
+            {
+                await request.ExecuteNonQueryAsync();
+            }
+
+            var checks = service.CancelChecks;
+            await NotifyAsTenantAsync(app, $$"""{"action":"cancel","queue":"default","job_id":{{result.Job.Id}}}""");
+            await WaitUntilAsync(() => service.CancelChecks > checks);
+            await transaction.CommitAsync();
+
             await stopping;
             Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(8), "The job was soft-stopped at the deadline rather than cancelled.");
 
