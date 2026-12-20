@@ -58,6 +58,12 @@ internal static partial class Log
     [LoggerMessage(18, LogLevel.Critical, "The producer for queue '{Queue}' stopped on an unexpected exception; this node works the queue no more until it restarts.")]
     public static partial void ProducerFaulted(ILogger logger, Exception exception, string queue);
 
+    [LoggerMessage(19, LogLevel.Error, "Checking {Count} jobs for a requested cancel failed; checking again.")]
+    public static partial void CancelCheckFailed(ILogger logger, Exception exception, int count);
+
+    [LoggerMessage(20, LogLevel.Warning, "A cancellation callback threw for job {JobId}.")]
+    public static partial void JobCancelCallbackFailed(ILogger logger, Exception exception, long jobId);
+
     [LoggerMessage(40, LogLevel.Error, "Finishing batch {BatchId} failed; retrying on the next pass.")]
     public static partial void BatchFinishFailed(ILogger logger, Exception exception, long batchId);
 

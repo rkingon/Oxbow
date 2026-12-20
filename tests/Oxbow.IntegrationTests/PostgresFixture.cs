@@ -13,6 +13,10 @@ public sealed class PostgresFixture : IAsyncLifetime
 {
     public const string AppRole = "oxbow_app";
     private const string AppPassword = "oxbow_app_password";
+
+    /// <summary>Can connect, and so NOTIFY, but has no grants on Oxbow's tables.</summary>
+    public const string TenantRole = "oxbow_tenant";
+    private const string TenantPassword = "oxbow_tenant_password";
     private static int prefixCounter;
 
     // Concurrent GRANTs on the same schema race on its catalog row ("tuple concurrently updated").
@@ -32,12 +36,19 @@ public sealed class PostgresFixture : IAsyncLifetime
         Password = AppPassword,
     }.ConnectionString;
 
+    public string TenantConnectionString => new NpgsqlConnectionStringBuilder(OwnerConnectionString)
+    {
+        Username = TenantRole,
+        Password = TenantPassword,
+    }.ConnectionString;
+
     public async ValueTask InitializeAsync()
     {
         await _container.StartAsync();
         var database = new NpgsqlConnectionStringBuilder(OwnerConnectionString).Database;
         await ExecuteAsOwnerAsync($"""
             CREATE ROLE {AppRole} LOGIN PASSWORD '{AppPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+            CREATE ROLE {TenantRole} LOGIN PASSWORD '{TenantPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
             REVOKE CREATE ON SCHEMA public FROM PUBLIC;
             REVOKE TEMPORARY ON DATABASE "{database}" FROM PUBLIC;
 

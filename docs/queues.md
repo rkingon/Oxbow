@@ -32,3 +32,6 @@ await oxbow.ResumeQueueAsync("email");
 Pausing applies to every node: running jobs finish, no new ones start. It's stored in `{prefix}queue`, so a paused
 queue stays paused across restarts and on nodes that start later. Nodes learn of a pause by notification; one whose
 listener connection is down catches up when it reconnects, or within about 30 seconds by polling (2 with `PollOnly`).
+A notification only prompts each node to read the queue's row before its next fetch, so whether a queue is paused is
+whatever `paused_at` says, and the roles that may pause or resume it are the roles that may update its row. A
+notification from any other role that can connect pauses or resumes nothing.

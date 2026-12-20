@@ -29,7 +29,8 @@ internal sealed class Producer(
         new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
 
     private readonly ConcurrentDictionary<long, RunningJob> _active = new();
-    private readonly ConcurrentDictionary<long, DateTimeOffset> _pendingCancels = new();
+    // Keyed by attempt, with when each was received.
+    private readonly ConcurrentDictionary<(long Id, DateTimeOffset AttemptedAt), DateTimeOffset> _pendingCancels = new();
     private volatile bool _paused;
     private volatile bool _fetching;
     private volatile Exception? _fault;
@@ -37,13 +38,12 @@ internal sealed class Producer(
     // Its fetch loop has ended, so no fetch can claim a pending cancel, and nothing would evict one.
     private volatile bool _ended;
 
-    // A database read of the pause applies only if no notification arrived while it ran and no read issued after it
-    // has applied, so neither a notification nor a reconnect's resync is undone by an older read.
+    // A read of the pause applies only if no read issued after it has applied.
     private readonly Lock _pauseLock = new();
-    private int _pauseVersion;
     private long _pauseReads;
     private long _pauseReadApplied;
     private int _resyncRequested;
+    private long _resyncs;
 
     private readonly FetchLimits? _limits = FetchLimits.For(queueOptions);
 
@@ -59,6 +59,8 @@ internal sealed class Producer(
 
     public int ActiveCount => _active.Count;
 
+    public IEnumerable<long> ActiveJobIds => _active.Keys;
+
     /// <summary>Whether its first queue upsert succeeded, so its fetch loop is live.</summary>
     public bool Fetching => _fetching;
 
@@ -67,40 +69,57 @@ internal sealed class Producer(
 
     internal Task Polls { get; private set; } = Task.CompletedTask;
 
+    /// <summary>How many reads <see cref="Resync"/> has led to.</summary>
+    internal long Resyncs => Interlocked.Read(ref _resyncs);
+
     public void TriggerFetch() => _wake.Writer.TryWrite(true);
 
-    public void SetPaused(bool paused)
-    {
-        lock (_pauseLock)
-        {
-            _pauseVersion++;
-            _paused = paused;
-        }
-
-        if (!paused)
-        {
-            TriggerFetch();
-        }
-    }
-
-    /// <summary>Re-reads the pause before the next fetch, for when notifications may have been missed.</summary>
+    /// <summary>
+    /// Re-reads the pause before the next fetch: on a pause or resume notification, which only says the row may have
+    /// changed, and after a reconnect, when notifications may have been missed.
+    /// </summary>
     public void Resync()
     {
         Volatile.Write(ref _resyncRequested, 1);
         TriggerFetch();
     }
 
-    public void CancelJob(long jobId)
+    /// <summary>Cancels the attempt that started at <paramref name="attemptedAt"/>, read from its row.</summary>
+    public void CancelJob(long jobId, DateTimeOffset attemptedAt)
     {
-        if (_active.TryGetValue(jobId, out var running))
+        if (CancelActive(jobId, attemptedAt) || _ended)
+        {
+            return;
+        }
+
+        // The cancel can arrive while the job is being fetched; apply it once the job starts. Start registers the job
+        // before claiming its pending cancel, and this records the cancel before looking again, so one of them sees
+        // the other.
+        _pendingCancels[(jobId, attemptedAt)] = timeProvider.GetUtcNow();
+        if (_active.TryGetValue(jobId, out var running) && running.Row.AttemptedAt == attemptedAt
+            && _pendingCancels.TryRemove((jobId, attemptedAt), out _))
+        {
+            CancelActive(jobId, attemptedAt);
+        }
+    }
+
+    private bool CancelActive(long jobId, DateTimeOffset attemptedAt)
+    {
+        if (!_active.TryGetValue(jobId, out var running) || running.Row.AttemptedAt != attemptedAt)
+        {
+            return false;
+        }
+
+        try
         {
             running.Cancel();
         }
-        else if (!_ended)
+        catch (AggregateException ex)
         {
-            // The cancel can arrive while the job is being fetched; apply it once the job starts.
-            _pendingCancels[jobId] = timeProvider.GetUtcNow();
+            Log.JobCancelCallbackFailed(logger, ex, jobId);
         }
+
+        return true;
     }
 
     public async Task WhenIdleAsync()
@@ -172,20 +191,11 @@ internal sealed class Producer(
                     }
                 }
 
-                if (Interlocked.Exchange(ref _resyncRequested, 0) == 1)
+                if (!await ResyncAsync(fetchToken).ConfigureAwait(false))
                 {
-                    try
-                    {
-                        await RefreshPausedAsync(ReadPausedAsync, fetchToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (!fetchToken.IsCancellationRequested)
-                    {
-                        Volatile.Write(ref _resyncRequested, 1);
-                        Log.PollFailed(logger, ex, queue);
-                        await Backoff.DelayAsync(TimeSpan.FromSeconds(1), fetchToken).ConfigureAwait(false);
-                        TriggerFetch();
-                        continue;
-                    }
+                    await Backoff.DelayAsync(TimeSpan.FromSeconds(1), fetchToken).ConfigureAwait(false);
+                    TriggerFetch();
+                    continue;
                 }
 
                 var slots = queueOptions.MaxWorkers - _active.Count;
@@ -281,9 +291,37 @@ internal sealed class Producer(
         static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
     }
 
-    private TimeSpan SettingsPollInterval => runtime.Options.PollOnly ? TimeSpan.FromSeconds(2) : TimeSpan.FromSeconds(30);
+    private TimeSpan SettingsPollInterval =>
+        runtime.Options.SettingsPollInterval ?? (runtime.Options.PollOnly ? TimeSpan.FromSeconds(2) : TimeSpan.FromSeconds(30));
 
-    private TimeSpan CancelPollInterval => runtime.Options.PollOnly ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(1);
+    private TimeSpan CancelPollInterval => CancelPollIntervalFor(runtime.Options);
+
+    internal static TimeSpan CancelPollIntervalFor(OxbowOptions options) =>
+        options.CancelPollInterval ?? (options.PollOnly ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(1));
+
+    /// <summary>Re-reads the pause if a resync was requested; false if the read failed, leaving it requested.</summary>
+    private async Task<bool> ResyncAsync(CancellationToken cancellationToken)
+    {
+        // A resync requested while the first read ran may follow a change it missed, so it gets one more read. Only one:
+        // a stream of requests mustn't keep the queue from fetching. A pause committed during the second read can let
+        // one more fetch through, as one committed during a fetch does.
+        for (var reads = 0; reads < 2 && Interlocked.Exchange(ref _resyncRequested, 0) == 1; reads++)
+        {
+            try
+            {
+                await RefreshPausedAsync(ReadPausedAsync, cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref _resyncs);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                Volatile.Write(ref _resyncRequested, 1);
+                Log.PollFailed(logger, ex, queue);
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private void Start(JobRow row, CancellationToken workToken)
     {
@@ -298,7 +336,7 @@ internal sealed class Producer(
 
         var running = new RunningJob(row);
         _active[row.Id] = running;
-        if (_pendingCancels.TryRemove(row.Id, out _))
+        if (_pendingCancels.TryRemove((row.Id, row.AttemptedAt!.Value), out _))
         {
             running.Cancel();
         }
@@ -312,7 +350,8 @@ internal sealed class Producer(
                 }
                 finally
                 {
-                    _active.TryRemove(row.Id, out _);
+                    // A rescued attempt this node fetched again may have replaced this one.
+                    _active.TryRemove(KeyValuePair.Create(row.Id, running));
                     running.Dispose();
                     TriggerFetch();
                     if (key is not null)
@@ -506,11 +545,9 @@ internal sealed class Producer(
 
     private async Task RefreshPausedAsync(Func<CancellationToken, Task<bool>> read, CancellationToken cancellationToken)
     {
-        int version;
         long readId;
         lock (_pauseLock)
         {
-            version = _pauseVersion;
             readId = ++_pauseReads;
         }
 
@@ -518,7 +555,7 @@ internal sealed class Producer(
         bool resumed;
         lock (_pauseLock)
         {
-            if (version != _pauseVersion || readId < _pauseReadApplied)
+            if (readId < _pauseReadApplied)
             {
                 return;
             }
@@ -537,11 +574,11 @@ internal sealed class Producer(
     private async Task PollCancellationsAsync(CancellationToken cancellationToken)
     {
         var expired = timeProvider.GetUtcNow() - PendingCancelLifetime;
-        foreach (var (id, at) in _pendingCancels)
+        foreach (var pending in _pendingCancels)
         {
-            if (at < expired)
+            if (pending.Value < expired)
             {
-                _pendingCancels.TryRemove(id, out _);
+                _pendingCancels.TryRemove(pending);
             }
         }
 
@@ -551,6 +588,16 @@ internal sealed class Producer(
             return;
         }
 
+        foreach (var requested in await ReadCancelRequestedAsync(runtime, ids, cancellationToken).ConfigureAwait(false))
+        {
+            CancelJob(requested.Id, requested.AttemptedAt);
+        }
+    }
+
+    /// <summary>Which of <paramref name="ids"/> are running attempts whose cancel has been requested.</summary>
+    internal static async Task<List<CancelRequest>> ReadCancelRequestedAsync(OxbowRuntime runtime, long[] ids, CancellationToken cancellationToken)
+    {
+        var requests = new List<CancelRequest>();
         var command = runtime.DataSource.CreateCommand(runtime.Sql.GetCancelRequested);
         await using (command.ConfigureAwait(false))
         {
@@ -560,10 +607,12 @@ internal sealed class Producer(
             {
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    CancelJob(reader.GetInt64(0));
+                    requests.Add(new CancelRequest(reader.GetInt64(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2)));
                 }
             }
         }
+
+        return requests;
     }
 
     private async Task EveryAsync(TimeSpan interval, Func<CancellationToken, Task> work, CancellationToken cancellationToken)
@@ -608,6 +657,9 @@ internal sealed class Producer(
         }
     }
 }
+
+/// <summary>A running attempt whose cancel has been requested, as its row says.</summary>
+internal readonly record struct CancelRequest(long Id, string Queue, DateTimeOffset AttemptedAt);
 
 /// <summary>The limits a queue's fetch enforces; null for a queue with none.</summary>
 internal sealed record FetchLimits(ConcurrencyLimit? Concurrency, RateLimit? Rate = null, RateLimit? PartitionRate = null)

@@ -106,6 +106,11 @@ public sealed class OxbowOptions
 
     internal TimeSpan BatchFinisherInterval { get; set; } = TimeSpan.FromSeconds(1);
 
+    // A producer's polls for its queue's pause and its jobs' cancels; null keeps the defaults, which depend on PollOnly.
+    internal TimeSpan? SettingsPollInterval { get; set; }
+
+    internal TimeSpan? CancelPollInterval { get; set; }
+
     /// <summary>Registers a periodic job.</summary>
     /// <param name="schedule">When it runs.</param>
     /// <param name="createArgs">Creates the args for each run.</param>
