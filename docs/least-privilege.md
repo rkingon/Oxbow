@@ -23,7 +23,10 @@ GRANT SELECT, INSERT ON public.oxbow_job_step TO "app_role";
 `oxbow_job_step` rows are deleted with their job by its foreign key's `ON DELETE CASCADE`, which Postgres runs as the
 table's owner, so the runtime role needs no `DELETE` on it.
 
-LISTEN and NOTIFY need no grant.
+LISTEN and NOTIFY need no grant. Postgres checks no permission on NOTIFY, so Oxbow treats a control notification
+(cancel, pause, resume) only as a prompt to read the row it names, and acts on what the row says. A role that can
+connect but can't update a job or queue row, such as an application role with none of these grants, can't cancel the
+job or pause the queue by sending one. The runtime role above can update every job and queue, so it can.
 
 ## What Oxbow assumes about your session
 

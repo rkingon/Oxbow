@@ -38,6 +38,8 @@ internal sealed class OxbowHostedService(
     // Bounded and lossy: a dropped signal waits for the leader's sweep.
     private readonly Channel<string> _signalledSequences = Channel.CreateBounded<string>(
         new BoundedChannelOptions(10_000) { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
+    private readonly CancelHints _cancelHints = new();
+    private long _cancelChecks;
     private readonly Lock _gate = new();
     private CancellationTokenRegistration _onStarted;
     private Task? _stopping;
@@ -45,6 +47,7 @@ internal sealed class OxbowHostedService(
     private bool _disposed;
     private Task _notifierLoop = Task.CompletedTask;
     private Task _completerLoop = Task.CompletedTask;
+    private Task _cancelCheckLoop = Task.CompletedTask;
     private Completer? _completer;
     private Maintenance? _maintenance;
     private DiscardHooks? _discardHooks;
@@ -52,6 +55,9 @@ internal sealed class OxbowHostedService(
     internal Elector? Elector { get; private set; }
 
     internal IReadOnlyDictionary<string, Producer> Producers => _producers;
+
+    /// <summary>How many checks of cancel notifications against their rows have completed.</summary>
+    internal long CancelChecks => Interlocked.Read(ref _cancelChecks);
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -190,8 +196,13 @@ internal sealed class OxbowHostedService(
                     {
                         producer.Resync();
                     }
+
+                    _cancelHints.RequestSweep();
                 };
                 _notifierLoop = Task.Run(() => notifier.RunAsync(_notifierSource.Token), CancellationToken.None);
+
+                // Outlives the producers' cancel polls, which stop with fetching, so draining jobs still get cancels.
+                _cancelCheckLoop = Task.Run(() => CheckCancelsAsync(_notifierSource.Token), CancellationToken.None);
             }
             else
             {
@@ -215,6 +226,9 @@ internal sealed class OxbowHostedService(
     {
         await _fetchSource.CancelAsync().ConfigureAwait(false);
         await Task.WhenAll(_loops).ConfigureAwait(false);
+
+        // Every job fetched is now registered, so this sees any an earlier sweep missed.
+        _cancelHints.RequestSweep();
 
         var idle = Task.WhenAll(_producers.Values.Select(p => p.WhenIdleAsync()));
         try
@@ -244,6 +258,7 @@ internal sealed class OxbowHostedService(
 
         await _notifierSource.CancelAsync().ConfigureAwait(false);
         await _notifierLoop.ConfigureAwait(false);
+        await _cancelCheckLoop.ConfigureAwait(false);
     }
 
     private async Task CheckSchemaVersionAsync(CancellationToken cancellationToken)
@@ -296,6 +311,8 @@ internal sealed class OxbowHostedService(
         }
     }
 
+    // Anyone who can connect can NOTIFY, so a control notification only says a row may have changed: what's cancelled
+    // or paused is what the rows say.
     private void OnControlNotification(string payload)
     {
         var control = JsonSerializer.Deserialize(payload, OxbowJsonContext.Default.ControlPayload);
@@ -313,25 +330,73 @@ internal sealed class OxbowHostedService(
         switch (control.Action)
         {
             // CancelAsync sends job_id; CancelManyAsync sends job_ids, which alpha.3 nodes ignore and pick up by polling.
-            case "cancel" when _producers.TryGetValue(queue, out var producer):
+            case "cancel" when _producers.ContainsKey(queue):
                 if (control.JobId is { } jobId)
                 {
-                    producer.CancelJob(jobId);
+                    _cancelHints.Add([jobId]);
                 }
 
-                foreach (var id in control.JobIds ?? [])
+                if (control.JobIds is { Length: > 0 } jobIds)
                 {
-                    producer.CancelJob(id);
+                    _cancelHints.Add(jobIds);
                 }
 
                 break;
             case "pause" or "resume":
                 foreach (var target in _producers.Values.Where(p => queue == "*" || p.Queue == queue))
                 {
-                    target.SetPaused(control.Action == "pause");
+                    target.Resync();
                 }
 
                 break;
+        }
+    }
+
+    private async Task CheckCancelsAsync(CancellationToken cancellationToken)
+    {
+        long[] batch = [];
+        var failures = 0;
+        try
+        {
+            while (true)
+            {
+                if (batch.Length == 0)
+                {
+                    batch = _cancelHints.TakeBatch(() => _producers.Values.SelectMany(p => p.ActiveJobIds));
+                    if (batch.Length == 0)
+                    {
+                        await _cancelHints.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+
+                List<CancelRequest> requests;
+                try
+                {
+                    requests = await Producer.ReadCancelRequestedAsync(runtime, batch, cancellationToken).ConfigureAwait(false);
+                    failures = 0;
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    Log.CancelCheckFailed(_logger, ex, batch.Length);
+                    await Backoff.DelayAsync(Backoff.For(++failures), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                batch = [];
+                foreach (var request in requests)
+                {
+                    if (_producers.TryGetValue(request.Queue, out var producer))
+                    {
+                        producer.CancelJob(request.Id, request.AttemptedAt);
+                    }
+                }
+
+                Interlocked.Increment(ref _cancelChecks);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
         }
     }
 }

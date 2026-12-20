@@ -541,7 +541,7 @@ internal sealed class OxbowSql
         MaxJobId = $"SELECT coalesce(max(id), 0) FROM {job}";
 
         GetCancelRequested = $"""
-            SELECT id FROM {job}
+            SELECT id, queue, attempted_at FROM {job}
             WHERE id = ANY(@ids::bigint[])
               AND state = 'running'
               AND metadata ? 'cancel_attempted_at'

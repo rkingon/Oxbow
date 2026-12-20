@@ -291,9 +291,14 @@ producer needs no locks:
   node that shouldn't take some work doesn't run that queue;
 - each job runs on its own task with its own linked `CancellationTokenSource`;
 - cancel requests come in by NOTIFY (`{action:"cancel", job_id, queue}`, or `job_ids` from a bulk cancel), with a poll of `cancel_attempted_at` for
-  running IDs as backup (every 1 min, or 2 s in poll-only mode). A cancel that arrives mid-fetch is held and applied
-  once the job starts, as in River;
-- pause and resume come from control NOTIFYs plus a 2 s poll of the `{p}queue` row. While paused, the producer doesn't
+  running IDs as backup (every 1 min, or 2 s in poll-only mode). Anyone who can connect can NOTIFY, so a notification
+  is only a hint: the node checks the named IDs' rows in one read (`state = 'running'` with `cancel_attempted_at`) and
+  cancels the attempts they name, routed by each row's queue. The check runs on one loop with a bounded queue of
+  hints; an overflow, a listener reconnect, and the end of fetching at shutdown each check every job the node is
+  running instead, and the loop lasts until running jobs drain. A cancel that arrives mid-fetch is held for that
+  attempt and applied once the job starts, as in River;
+- pause and resume come from control NOTIFYs plus a 30 s poll of the `{p}queue` row (2 s in poll-only mode). A
+  notification only makes the producer re-read the row before its next fetch. While paused, the producer doesn't
   fetch, and running jobs finish;
 - on start, the producer upserts its `{p}queue` row (River's `QueueCreateOrSetUpdatedAt`);
 - a queue with a `ConcurrencyLimit` fetches with `GetAvailableLimited` instead, which leaves out keys at their limit and
