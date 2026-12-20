@@ -5,7 +5,9 @@ All notable changes to this project are documented here. The format follows
 
 ## 1.2.1 (2026-12-20)
 
-TODO(keybump): what this release is.
+Control notifications are prompts, not commands: a cancel, pause or resume heard over LISTEN/NOTIFY makes a node read
+the job's or queue's row and act on what it says, so only a role that can update those rows can cancel, pause or
+resume. The database schema is unchanged.
 
 **Upgrading:**
 
