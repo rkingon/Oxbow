@@ -5,7 +5,9 @@ All notable changes to this project are documented here. The format follows
 
 ## 1.3.0 (2026-12-28)
 
-TODO(keybump): what this release is.
+SQL can now insert, cancel and retry a job through functions Oxbow installs, wake-ups included, so a database function
+that enqueues with its own rows no longer writes to the job table by hand. Two waits for the queue's poll are gone with
+it: a job met as a duplicate by a unique insert, and a job retried.
 
 **Upgrading:**
 
