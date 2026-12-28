@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
@@ -6,6 +5,8 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -23,7 +24,10 @@ internal sealed partial class OxbowClient(
         ? services.GetServices<IJobInsertMiddleware>().ToArray()
         : null;
 
-    private readonly ConcurrentDictionary<string, long> _lastNotified = new(StringComparer.Ordinal);
+    private readonly InsertWakes _wakes = new(
+        runtime,
+        timeProvider,
+        services.GetService<ILoggerFactory>()?.CreateLogger<OxbowClient>() ?? NullLogger<OxbowClient>.Instance);
 
     private const int BulkBatchSize = 1_000;
 
@@ -79,7 +83,7 @@ internal sealed partial class OxbowClient(
 
         return await OnAmbientOrOwnTransactionAsync(
             scope,
-            (connection, transaction) => InsertPreparedAsync(connection, transaction, jobs, scope, cancellationToken),
+            (connection, transaction, trails) => InsertPreparedAsync(connection, transaction, trails, jobs, scope, cancellationToken),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -101,7 +105,7 @@ internal sealed partial class OxbowClient(
         var jobs = Prepare(items, checkKinds: true);
         return jobs.Count == 0
             ? Task.FromResult<IReadOnlyList<InsertResult>>([])
-            : InsertPreparedAsync(connection, transaction, jobs, scope, cancellationToken);
+            : InsertPreparedAsync(connection, transaction, trails: null, jobs, scope, cancellationToken);
     }
 
     public Task<int> InsertManyFastAsync(IEnumerable<InsertManyItem> items, CancellationToken cancellationToken = default) =>
@@ -117,7 +121,7 @@ internal sealed partial class OxbowClient(
 
         return await OnAmbientOrOwnTransactionAsync(
             scope,
-            (connection, transaction) => CopyPreparedAsync(connection, transaction, jobs, scope, cancellationToken),
+            (connection, transaction, trails) => CopyPreparedAsync(connection, transaction, trails, jobs, scope, cancellationToken),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -137,7 +141,7 @@ internal sealed partial class OxbowClient(
     {
         ValidateCallerConnection(connection, transaction);
         var jobs = PrepareFast(items);
-        return jobs.Count == 0 ? Task.FromResult(0) : CopyPreparedAsync(connection, transaction, jobs, scope, cancellationToken);
+        return jobs.Count == 0 ? Task.FromResult(0) : CopyPreparedAsync(connection, transaction, trails: null, jobs, scope, cancellationToken);
     }
 
     private List<JobInsertParams> PrepareFast(IEnumerable<InsertManyItem> items)
@@ -155,17 +159,18 @@ internal sealed partial class OxbowClient(
 
     /// <summary>
     /// Runs <paramref name="insert"/> in the ambient transaction if the inserting scope's accessor has one, otherwise in a
-    /// transaction of its own, unless <see cref="OxbowOptions.RequireAmbientTransaction"/> forbids that.
+    /// transaction of its own, unless <see cref="OxbowOptions.RequireAmbientTransaction"/> forbids that. In its own
+    /// transaction, <paramref name="insert"/> gets a set to add queues to wake once it commits; in the ambient one, null.
     /// </summary>
     private async Task<T> OnAmbientOrOwnTransactionAsync<T>(
         IServiceProvider? scope,
-        Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> insert,
+        Func<NpgsqlConnection, NpgsqlTransaction, HashSet<string>?, Task<T>> insert,
         CancellationToken cancellationToken)
     {
         if (scope?.GetService<IOxbowTransactionAccessor>()?.Current is var (ambientConnection, ambientTransaction))
         {
             ValidateCallerConnection(ambientConnection, ambientTransaction);
-            return await insert(ambientConnection, ambientTransaction).ConfigureAwait(false);
+            return await insert(ambientConnection, ambientTransaction, null).ConfigureAwait(false);
         }
 
         if (runtime.Options.RequireAmbientTransaction)
@@ -182,8 +187,14 @@ internal sealed partial class OxbowClient(
             var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
             await using (transaction.ConfigureAwait(false))
             {
-                var result = await insert(connection, transaction).ConfigureAwait(false);
+                var trails = new HashSet<string>(StringComparer.Ordinal);
+                var result = await insert(connection, transaction, trails).ConfigureAwait(false);
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                foreach (var queue in trails)
+                {
+                    _wakes.Trail(queue);
+                }
+
                 return result;
             }
         }
@@ -192,6 +203,7 @@ internal sealed partial class OxbowClient(
     private async Task<int> CopyPreparedAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
+        HashSet<string>? trails,
         List<JobInsertParams> jobs,
         IServiceProvider? scope,
         CancellationToken cancellationToken)
@@ -199,7 +211,7 @@ internal sealed partial class OxbowClient(
         var count = 0;
         JobInsertDelegate copy = async context =>
         {
-            count = await CopyAsync(connection, transaction, context.Jobs, context.CancellationToken).ConfigureAwait(false);
+            count = await CopyAsync(connection, transaction, trails, context.Jobs, context.CancellationToken).ConfigureAwait(false);
             return [];
         };
         await RunInsertPipelineAsync(jobs, copy, scope, cancellationToken).ConfigureAwait(false);
@@ -209,6 +221,7 @@ internal sealed partial class OxbowClient(
     private async Task<int> CopyAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
+        HashSet<string>? trails,
         IReadOnlyList<JobInsertParams> jobs,
         CancellationToken cancellationToken)
     {
@@ -246,7 +259,8 @@ internal sealed partial class OxbowClient(
             count = (int)await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await NotifyAsync(connection, transaction, jobs.Where(j => InitialState(j) == "available").Select(j => j.Queue), cancellationToken).ConfigureAwait(false);
+        await NotifyAsync(connection, transaction, trails, jobs.Where(j => InitialState(j) == "available").Select(j => j.Queue), cancellationToken)
+            .ConfigureAwait(false);
         await NotifySequencesAsync(connection, transaction, jobs, cancellationToken).ConfigureAwait(false);
         OxbowDiagnostics.JobsInserted.Add(count);
         return count;
@@ -267,7 +281,7 @@ internal sealed partial class OxbowClient(
         var batch = PrepareBatch(items, options);
         return OnAmbientOrOwnTransactionAsync(
             scope,
-            (connection, transaction) => InsertBatchPreparedAsync(connection, transaction, batch, scope, cancellationToken),
+            (connection, transaction, trails) => InsertBatchPreparedAsync(connection, transaction, trails, batch, scope, cancellationToken),
             cancellationToken);
     }
 
@@ -289,7 +303,7 @@ internal sealed partial class OxbowClient(
     {
         ValidateCallerConnection(connection, transaction);
         var batch = PrepareBatch(items, options);
-        return InsertBatchPreparedAsync(connection, transaction, batch, scope, cancellationToken);
+        return InsertBatchPreparedAsync(connection, transaction, trails: null, batch, scope, cancellationToken);
     }
 
     public async Task<Batch?> GetBatchAsync(long id, CancellationToken cancellationToken = default)
@@ -350,6 +364,7 @@ internal sealed partial class OxbowClient(
     private async Task<BatchInsertResult> InsertBatchPreparedAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
+        HashSet<string>? trails,
         PreparedBatch batch,
         IServiceProvider? scope,
         CancellationToken cancellationToken)
@@ -401,7 +416,7 @@ internal sealed partial class OxbowClient(
                     job.Metadata["oxbow:batch_id"] = batchId;
                 }
 
-                return ExecuteInsertAsync(connection, transaction, context.Jobs, context.CancellationToken, insert);
+                return ExecuteInsertAsync(connection, transaction, trails, context.Jobs, context.CancellationToken, insert);
             },
             scope,
             cancellationToken).ConfigureAwait(false);
@@ -1143,12 +1158,13 @@ internal sealed partial class OxbowClient(
     internal Task<IReadOnlyList<InsertResult>> InsertPreparedAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
+        HashSet<string>? trails,
         List<JobInsertParams> jobs,
         IServiceProvider? scope,
         CancellationToken cancellationToken) =>
         RunInsertPipelineAsync(
             jobs,
-            context => ExecuteInsertAsync(connection, transaction, context.Jobs, context.CancellationToken),
+            context => ExecuteInsertAsync(connection, transaction, trails, context.Jobs, context.CancellationToken),
             scope,
             cancellationToken);
 
@@ -1201,6 +1217,7 @@ internal sealed partial class OxbowClient(
     private async Task<IReadOnlyList<InsertResult>> ExecuteInsertAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
+        HashSet<string>? trails,
         IReadOnlyList<JobInsertParams> jobs,
         CancellationToken cancellationToken,
         BatchInsert? batch = null)
@@ -1261,6 +1278,7 @@ internal sealed partial class OxbowClient(
         await NotifyAsync(
             connection,
             transaction,
+            trails,
             results.Where(r => !r.UniqueSkippedAsDuplicate && r.Job.State == JobState.Available).Select(r => r.Job.Queue),
             cancellationToken).ConfigureAwait(false);
         await NotifySequencesAsync(connection, transaction, jobs, cancellationToken).ConfigureAwait(false);
@@ -1274,14 +1292,32 @@ internal sealed partial class OxbowClient(
         return results;
     }
 
+    /// <summary>
+    /// NOTIFYs each queue that got an available job. With <paramref name="trails"/>, Oxbow's own transaction, a queue
+    /// <see cref="InsertWakes"/> holds back is added to it instead. A caller's transaction always notifies: Oxbow can't
+    /// see its commit to send a trailing one.
+    /// </summary>
     private async Task NotifyAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
+        HashSet<string>? trails,
         IEnumerable<string> availableQueues,
         CancellationToken cancellationToken)
     {
-        var queues = availableQueues.Distinct(StringComparer.Ordinal).Where(ShouldNotify).ToArray();
-        if (queues.Length == 0)
+        var queues = new List<string>();
+        foreach (var queue in availableQueues.Distinct(StringComparer.Ordinal))
+        {
+            if (trails is null || _wakes.TryLead(queue))
+            {
+                queues.Add(queue);
+            }
+            else
+            {
+                trails.Add(queue);
+            }
+        }
+
+        if (queues.Count == 0)
         {
             return;
         }
@@ -1337,35 +1373,6 @@ internal sealed partial class OxbowClient(
         if (transaction is not null && !ReferenceEquals(transaction.Connection, connection))
         {
             throw new InvalidOperationException("The transaction belongs to a different connection.");
-        }
-    }
-
-    /// <summary>
-    /// River's notify limiter: one wake-up per queue per fetch cooldown is enough, since a woken producer fetches
-    /// everything available. A wake-up lost to a rolled-back transaction is covered by polling.
-    /// </summary>
-    private bool ShouldNotify(string queue)
-    {
-        var now = timeProvider.GetTimestamp();
-        var cooldown = (long)(runtime.Options.FetchCooldown.TotalSeconds * timeProvider.TimestampFrequency);
-        while (true)
-        {
-            if (_lastNotified.TryGetValue(queue, out var last))
-            {
-                if (now - last < cooldown)
-                {
-                    return false;
-                }
-
-                if (_lastNotified.TryUpdate(queue, now, last))
-                {
-                    return true;
-                }
-            }
-            else if (_lastNotified.TryAdd(queue, now))
-            {
-                return true;
-            }
         }
     }
 

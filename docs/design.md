@@ -415,8 +415,14 @@ jobs are exempt from the cleaner. `RetryAsync` and `RetryManyAsync` return a fin
    between two transactions makes the second wait for the first to commit or roll back. Uniqueness is never checked in
    application code.
 6. NOTIFY `{s}.{p}insert` for each distinct queue that got an `available` row, on the same connection and inside the
-   same transaction. As in River, a per-queue limiter sends at most one NOTIFY per fetch cooldown, since one wake-up
-   makes the producer fetch everything available; a wake-up lost to a rolled-back transaction is covered by polling.
+   same transaction. In a caller's transaction (or ambient one), every insert notifies: Oxbow can't see when it
+   commits. Postgres serializes the commits of transactions that NOTIFY, with a global lock held through the
+   WAL flush, so Oxbow's own transactions coalesce: per queue, at most one notifies in the transaction per fetch
+   cooldown, and any held back sends one trailing NOTIFY after it commits, a cooldown after the last. A job is left to
+   the poll only if its wake-up can't be sent: in autocommit on a caller's connection (`transaction: null`), the
+   insert and the NOTIFY are two commands, so a crash or cancellation between them; and in Oxbow's own transaction, a
+   trailing NOTIFY that fails (logged), a process that exits before sending it, or a commit whose acknowledgement is
+   lost.
 
 **Bulk insert** (`InsertManyAsync`) is one statement, River's `JobInsertFastMany` shape:
 `INSERT … SELECT … FROM unnest(@args::jsonb[], @kinds::text[], @states::text[], …)` with the state cast in SQL

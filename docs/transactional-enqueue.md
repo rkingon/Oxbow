@@ -23,7 +23,8 @@ await transaction.CommitAsync();
 - Oxbow runs its SQL on your connection without changing its role, settings, `search_path` or row-level security
   context.
 - `InsertManyAsync(connection, transaction, items)` inserts a batch in one statement, with the same guarantees.
-- Pass `transaction: null` to insert on your connection in autocommit mode.
+- Pass `transaction: null` to insert on your connection in autocommit mode. The insert and its NOTIFY are then two
+  commands, so a crash or cancellation between them leaves the job to the queue's poll (`FetchPollInterval`, 1 s).
 
 ## Dapper
 
