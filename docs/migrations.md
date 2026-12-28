@@ -68,3 +68,14 @@ owner, not the runtime role.
 
 When a release raises `OxbowSchema.LatestVersion`, its changelog says so. Add a migration with the new version's
 script before deploying the release; the previous release keeps working against the newer schema.
+
+A release's runtime may need less than its latest version. Version 4 adds only the [SQL
+functions](transactional-enqueue.md#from-sql), which Oxbow's runtime never calls, so 1.3 starts on version 3 and logs a
+warning naming the missing script, and 1.2 runs on version 4. Apply it whenever suits, before or after the deploy, and
+switch your SQL over to the functions once it's in; roll it back only after switching back. It creates three functions
+and touches no table, so it's safe to run against a live queue. `GrantOxbowAccess(role, version: 4)` grants nothing, as
+the runtime role doesn't need the functions; grant `EXECUTE` to the roles whose SQL calls them
+([least privilege](least-privilege.md#sql-functions)).
+
+`LatestVersion` is a constant, and `GetMigrations(fromVersion)` defaults `toVersion` to it, so code compiled against an
+older release keeps that release's value until it's rebuilt.

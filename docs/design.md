@@ -93,9 +93,20 @@ retained rows. It also adds `{p}job_step (job_id, name, output, created_at)`, ke
 [steps](long-running-jobs.md#steps). `job_id` references `{p}job` with `ON DELETE CASCADE`, so the cleaner, `DeleteAsync`
 and the bulk deletes remove a job's steps without knowing about them; the primary key serves the cascade.
 
+Version 4 adds `{p}job_insert`, `{p}job_cancel` and `{p}job_retry`: the client's `InsertAsync`, `CancelAsync` and
+`RetryAsync` for one job as plpgsql functions, for SQL that enqueues or manages a job in its own transaction
+([transactional enqueue](transactional-enqueue.md#from-sql), [managing jobs](managing-jobs.md#from-sql)). Each sends the
+client's notifications in the caller's transaction. They're `SECURITY INVOKER` with `search_path` pinned to
+`pg_catalog, pg_temp` and `EXECUTE` revoked from `PUBLIC`, so they let no role do what it couldn't do to the job table
+already. A migration's SQL is frozen once shipped, and the runtime must keep working on a schema without them, so they
+can't share the client's statements: integration tests run each against its client method on twin jobs and require the
+same rows and notifications. A change to one of those statements fails them until a new schema version replaces the
+function.
+
 The `{p}migration` table is a version marker that each script writes to. Nothing reads it as a migration runner. At
-startup the client checks `max(version)` against the version it requires and fails fast with a message naming the
-missing versions and how to get their SQL. It never applies them.
+startup the client checks `max(version)` against the version its runtime requires (`RequiredVersion`, 3, below
+`LatestVersion` when a version adds only what the runtime doesn't use) and fails fast with a message naming the missing
+versions and how to get their SQL; below `LatestVersion` it starts and logs a warning. It never applies them.
 
 ### Shipping the SQL
 
@@ -217,7 +228,7 @@ builder.Services.AddOxbow(o =>
 | `InsertAsync<TArgs>(NpgsqlConnection, NpgsqlTransaction?, args, options?, ct)` | Caller's connection and transaction. The insert NOTIFY is part of the transaction, so a rollback sends nothing. |
 | `InsertManyAsync(IEnumerable<InsertManyItem>, ct)` and the connection/transaction overload | Multi-row `INSERT … SELECT unnest(…)` with unique support; returns rows (see bulk insert). |
 | `CancelAsync(id, ct)` | Not started: becomes cancelled immediately. Running: `cancel_attempted_at` is set and a control NOTIFY goes out. Finalized: returned as is. |
-| `RetryAsync(id, ct)`, `DeleteAsync(id, ct)`, `GetAsync(id, ct)` | River semantics. Delete and retry never touch a running job. |
+| `RetryAsync(id, ct)`, `DeleteAsync(id, ct)`, `GetAsync(id, ct)` | River semantics. Delete and retry never touch a running job. A retried job that becomes available wakes its queue; one at 32767 attempts, the column's most, is left as it is. |
 | `RequestRescueAsync(id, attemptedAt, quietFor, ct)` | Not in River. Records `oxbow:rescue_requested` (`attempted_at`, `quiet_since`, `at`) if the job runs that attempt and its last sign of life is at or before `now() - quietFor`; the leader's rescuer selects it alongside jobs past `RescueStuckJobsAfter`, rechecks both in its update and decides as for any stuck job. Waits for the row lock and answers with the locked row. |
 | `ListAsync(JobListQuery, ct)` | Filters (`JobFilter`: kinds, queues, states, batch, metadata containment, tags), ascending or descending by ID, keyset cursor. |
 | `CancelManyAsync(JobFilter, ct)`, `RetryManyAsync(JobFilter, ct)`, `DeleteManyAsync(JobFilter, ct)` | The single-job semantics over every match, 1,000 jobs per statement in ID order up to the highest ID at the start, each batch its own transaction. A filter matching everything needs `All = true`; a `JobListQuery` is rejected, since its paging would suggest only a page is affected. Bulk cancel sends one control NOTIFY per queue per 300 running jobs (`{action:"cancel", queue, job_ids}`). Bulk retry skips, and counts, jobs whose unique key another live job holds. Returns counts. |
@@ -415,7 +426,9 @@ jobs are exempt from the cleaner. `RetryAsync` and `RetryManyAsync` return a fin
    between two transactions makes the second wait for the first to commit or roll back. Uniqueness is never checked in
    application code.
 6. NOTIFY `{s}.{p}insert` for each distinct queue that got an `available` row, on the same connection and inside the
-   same transaction. In a caller's transaction (or ambient one), every insert notifies: Oxbow can't see when it
+   same transaction. That includes a duplicate's existing row: `DO UPDATE` locks it until the insert commits, and a fetch
+   meanwhile skips it (`SKIP LOCKED`), its own wake-up spent. The batch finisher wakes a callback's duplicate the same
+   way. In a caller's transaction (or ambient one), every insert notifies: Oxbow can't see when it
    commits. Postgres serializes the commits of transactions that NOTIFY, with a global lock held through the
    WAL flush, so Oxbow's own transactions coalesce: per queue, at most one notifies in the transaction per fetch
    cooldown, and any held back sends one trailing NOTIFY after it commits, a cooldown after the last. A job is left to

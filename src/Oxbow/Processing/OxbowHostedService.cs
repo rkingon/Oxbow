@@ -279,12 +279,17 @@ internal sealed class OxbowHostedService(
             version = 0;
         }
 
-        if (version < OxbowSchema.LatestVersion)
+        if (version < OxbowSchema.RequiredVersion)
         {
             throw new InvalidOperationException(
                 $"Oxbow's schema in '{runtime.Options.Schema}' with prefix '{runtime.Options.TablePrefix}' is at version {version}, " +
-                $"but this release needs version {OxbowSchema.LatestVersion}. Apply the SQL from " +
+                $"but this release needs version {OxbowSchema.RequiredVersion}. Apply the SQL from " +
                 $"OxbowSchema.GetMigrations({version}, {OxbowSchema.LatestVersion}) in your own migrations; Oxbow never runs DDL itself.");
+        }
+
+        if (version < OxbowSchema.LatestVersion)
+        {
+            Log.SchemaBehind(_logger, runtime.Options.Schema, runtime.Options.TablePrefix, version, OxbowSchema.LatestVersion);
         }
     }
 

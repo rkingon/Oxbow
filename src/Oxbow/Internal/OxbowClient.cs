@@ -801,7 +801,11 @@ internal sealed partial class OxbowClient(
             cancellationToken);
 
     public Task<JobRow?> RetryAsync(long id, CancellationToken cancellationToken = default) =>
-        ThenPromoteSequenceAsync(id, () => SingleRowAsync(runtime.Sql.Retry, cancellationToken, ("id", id)), reread: true, cancellationToken);
+        ThenPromoteSequenceAsync(
+            id,
+            () => SingleRowAsync(runtime.Sql.Retry, cancellationToken, ("id", id), ("insert_channel", runtime.Sql.InsertChannel)),
+            reread: true,
+            cancellationToken);
 
     public Task<JobRow?> RequestRescueAsync(
         long id,
@@ -958,6 +962,7 @@ internal sealed partial class OxbowClient(
                 command.Parameters.AddWithValue("until", until);
                 command.Parameters.AddWithValue("limit", BulkBatchSize);
                 command.Parameters.AddWithValue("channel", runtime.Sql.ControlChannel);
+                command.Parameters.AddWithValue("insert_channel", runtime.Sql.InsertChannel);
                 try
                 {
                     var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -1275,11 +1280,13 @@ internal sealed partial class OxbowClient(
             }
         }
 
+        // A duplicate is the existing row, which ON CONFLICT locked until this commits: a fetch meanwhile skipped it, its
+        // own wake spent, so it's woken again.
         await NotifyAsync(
             connection,
             transaction,
             trails,
-            results.Where(r => !r.UniqueSkippedAsDuplicate && r.Job.State == JobState.Available).Select(r => r.Job.Queue),
+            results.Where(r => r.Job.State == JobState.Available).Select(r => r.Job.Queue),
             cancellationToken).ConfigureAwait(false);
         await NotifySequencesAsync(connection, transaction, jobs, cancellationToken).ConfigureAwait(false);
 

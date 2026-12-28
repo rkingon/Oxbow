@@ -426,12 +426,18 @@ internal sealed class Maintenance(
                         {
                             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                             {
-                                OxbowDiagnostics.JobsInserted.Add(1);
+                                // A duplicate's row was locked by the insert, so a fetch meanwhile skipped it: wake it too.
                                 if (reader.GetString(1) == "available")
                                 {
                                     queues.Add(reader.GetString(0));
                                 }
 
+                                if (reader.GetBoolean(3))
+                                {
+                                    continue;
+                                }
+
+                                OxbowDiagnostics.JobsInserted.Add(1);
                                 if (!reader.IsDBNull(2))
                                 {
                                     sequences.Add(reader.GetString(2));

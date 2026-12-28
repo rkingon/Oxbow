@@ -321,12 +321,13 @@ internal sealed class OxbowSql
             RETURNING input.ordinal::int - 1, j.state::text, j.sequence_key
             """;
 
+        // The lock and its row are the latest committed version, so a cancel that waited behind a completion sees it.
         Cancel = $"""
             WITH locked AS (
-                SELECT id, queue, state, finalized_at
+                SELECT *
                 FROM {job}
                 WHERE id = @id
-                FOR UPDATE
+                FOR NO KEY UPDATE
             ),
             notification AS (
                 SELECT id, pg_notify(@channel, json_build_object('action', 'cancel', 'job_id', id, 'queue', queue)::text)
@@ -348,12 +349,12 @@ internal sealed class OxbowSql
             )
             SELECT * FROM updated
             UNION ALL
-            SELECT {Columns(prefix + "job")} FROM {job} WHERE id = @id AND NOT EXISTS (SELECT 1 FROM updated)
+            SELECT {Columns("locked")} FROM locked WHERE NOT EXISTS (SELECT 1 FROM updated)
             """;
 
         Retry = $"""
             WITH locked AS (
-                SELECT id FROM {job} WHERE id = @id FOR UPDATE
+                SELECT * FROM {job} WHERE id = @id FOR NO KEY UPDATE
             ),
             updated AS (
                 UPDATE {job} AS j
@@ -364,20 +365,33 @@ internal sealed class OxbowSql
                         THEN 'pending'::{state}
                         ELSE 'available'::{state}
                     END,
-                    max_attempts = CASE WHEN j.attempt = j.max_attempts THEN j.max_attempts + 1 ELSE j.max_attempts END,
+                    max_attempts = greatest(j.max_attempts, j.attempt + 1),
                     finalized_at = NULL,
                     -- A cancellation requested during an earlier attempt must not cancel the next one.
                     metadata = j.metadata - 'cancel_attempted_at',
                     scheduled_at = now()
                 FROM locked
+                -- Judged on the locked row: the statement's snapshot may predate a change it waited for.
                 WHERE j.id = locked.id
-                  AND j.state <> 'running'
-                  AND NOT (j.state = 'available' AND j.scheduled_at < now())
+                  AND locked.state <> 'running'
+                  AND NOT (locked.state = 'available' AND locked.scheduled_at < now())
+                  -- Its next fetch would overflow attempt.
+                  AND locked.attempt < 32767
                 RETURNING {Columns("j")}
+            ),
+            -- An available job left as it is was locked, so a fetch meanwhile skipped it.
+            notified AS (
+                SELECT pg_notify(@insert_channel, json_build_object('queue', queue)::text)
+                FROM (
+                    SELECT queue FROM updated WHERE state = 'available'
+                    UNION ALL
+                    SELECT queue FROM locked WHERE state = 'available' AND NOT EXISTS (SELECT 1 FROM updated)
+                ) AS woken
             )
-            SELECT * FROM updated
+            -- Referenced so the NOTIFY runs; an unreferenced CTE is never evaluated.
+            SELECT * FROM updated WHERE (SELECT count(*) FROM notified) >= 0
             UNION ALL
-            SELECT {Columns(prefix + "job")} FROM {job} WHERE id = @id AND NOT EXISTS (SELECT 1 FROM updated)
+            SELECT {Columns("locked")} FROM locked WHERE NOT EXISTS (SELECT 1 FROM updated)
             """;
 
         Delete = $"""
@@ -463,6 +477,7 @@ internal sealed class OxbowSql
                   AND id <= @until
                   AND state <> 'running'
                   AND NOT (state = 'available' AND scheduled_at < now())
+                  AND attempt < 32767
                 ORDER BY id
                 LIMIT @limit
                 FOR UPDATE
@@ -495,21 +510,26 @@ internal sealed class OxbowSql
                         THEN 'pending'::{state}
                         ELSE 'available'::{state}
                     END,
-                    max_attempts = CASE WHEN j.attempt = j.max_attempts THEN j.max_attempts + 1 ELSE j.max_attempts END,
+                    max_attempts = greatest(j.max_attempts, j.attempt + 1),
                     finalized_at = NULL,
                     metadata = j.metadata - 'cancel_attempted_at',
                     scheduled_at = now()
                 FROM locked
                 WHERE j.id = locked.id
                   AND locked.id NOT IN (SELECT id FROM conflicts)
-                RETURNING j.id, j.sequence_key
+                RETURNING j.id, j.queue, j.state, j.sequence_key
+            ),
+            notified AS (
+                SELECT pg_notify(@insert_channel, json_build_object('queue', queue)::text)
+                FROM (SELECT DISTINCT queue FROM updated WHERE state = 'available') AS q
             )
             SELECT
                 (SELECT count(*) FROM locked),
                 (SELECT max(id) FROM locked),
                 (SELECT count(*) FROM updated),
                 (SELECT count(*) FROM conflicts),
-                (SELECT array_agg(DISTINCT sequence_key) FROM updated WHERE sequence_key IS NOT NULL)
+                (SELECT array_agg(DISTINCT sequence_key) FROM updated WHERE sequence_key IS NOT NULL),
+                (SELECT count(*) FROM notified)
             """;
 
         DeleteManyTemplate = $"""
@@ -946,9 +966,9 @@ internal sealed class OxbowSql
                 FROM finished AS f, counts AS c
                 WHERE b.id = f.id
             )
-            SELECT queue, state, sequence_key FROM complete_job WHERE NOT duplicate
+            SELECT queue, state, sequence_key, duplicate FROM complete_job
             UNION ALL
-            SELECT queue, state, sequence_key FROM success_job WHERE NOT duplicate
+            SELECT queue, state, sequence_key, duplicate FROM success_job
             """;
 
         string InsertCallback(string column, string from, string condition, string callback) => $"""

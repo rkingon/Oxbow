@@ -69,8 +69,11 @@ public sealed class PostgresFixture : IAsyncLifetime
 
     public async ValueTask DisposeAsync() => await _container.DisposeAsync();
 
-    /// <summary>Installs a fresh copy of the schema under a unique prefix and grants it to the app role.</summary>
-    public async Task<string> CreateSchemaAsync()
+    /// <summary>
+    /// Installs a fresh copy of the schema under a unique prefix and grants it to the app role, with EXECUTE on the SQL
+    /// functions if <paramref name="sqlFunctions"/>.
+    /// </summary>
+    public async Task<string> CreateSchemaAsync(bool sqlFunctions = false)
     {
         var prefix = $"t{Interlocked.Increment(ref prefixCounter)}_";
         await _ddl.WaitAsync();
@@ -82,6 +85,13 @@ public sealed class PostgresFixture : IAsyncLifetime
             }
 
             await ExecuteAsOwnerAsync(OxbowSchema.GetGrants(AppRole, tablePrefix: prefix));
+            if (sqlFunctions)
+            {
+                await ExecuteAsOwnerAsync($"""
+                    GRANT EXECUTE ON FUNCTION public.{prefix}job_insert(text, jsonb, integer, text, integer, timestamptz, text[], jsonb, text),
+                        public.{prefix}job_cancel(bigint), public.{prefix}job_retry(bigint) TO {AppRole};
+                    """);
+            }
         }
         finally
         {

@@ -8,8 +8,11 @@ namespace Oxbow;
 /// </summary>
 public static class OxbowSchema
 {
-    /// <summary>The schema version this release requires.</summary>
-    public const int LatestVersion = 3;
+    /// <summary>The schema version this release installs.</summary>
+    public const int LatestVersion = 4;
+
+    // What the runtime's own SQL needs. Version 4 adds only functions for SQL callers, so a node starts on version 3.
+    internal const int RequiredVersion = 3;
 
     /// <summary>
     /// The SQL to move the schema from <paramref name="fromVersion"/> to <paramref name="toVersion"/>, one script per
@@ -82,6 +85,7 @@ public static class OxbowSchema
         1 => $"001_initial.{direction}.sql",
         2 => $"002_v2.{direction}.sql",
         3 => $"003_v3.{direction}.sql",
+        4 => $"004_v4.{direction}.sql",
         _ => throw new ArgumentOutOfRangeException(nameof(version), version.ToString(CultureInfo.InvariantCulture)),
     };
 
