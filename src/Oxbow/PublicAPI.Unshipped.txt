@@ -1,4 +1,8 @@
 #nullable enable
+*REMOVED*const Oxbow.OxbowSchema.LatestVersion = 3 -> int
+*REMOVED*static Oxbow.OxbowSchema.GetMigrations(int fromVersion, int toVersion = 3, string! schema = "public", string! tablePrefix = "oxbow_") -> System.Collections.Generic.IReadOnlyList<Oxbow.OxbowMigration!>!
+const Oxbow.OxbowSchema.LatestVersion = 4 -> int
+static Oxbow.OxbowSchema.GetMigrations(int fromVersion, int toVersion = 4, string! schema = "public", string! tablePrefix = "oxbow_") -> System.Collections.Generic.IReadOnlyList<Oxbow.OxbowMigration!>!
 Oxbow.IOxbowClient.RequestRescueAsync(long id, System.DateTimeOffset attemptedAt, System.TimeSpan quietFor, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Oxbow.JobRow?>! (forwarded, contained in Oxbow.Abstractions)
 Oxbow.IOxbowProcessor
 Oxbow.IOxbowProcessor.GetStatusAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Oxbow.OxbowProcessorStatus!>

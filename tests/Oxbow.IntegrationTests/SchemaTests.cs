@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 
 namespace Oxbow.IntegrationTests;
@@ -63,25 +65,78 @@ public sealed class SchemaTests(PostgresFixture database)
     }
 
     [Fact]
-    public async Task Start_on_an_older_schema_names_the_upgrade()
+    public async Task Start_on_a_schema_older_than_the_runtime_needs_names_the_upgrade()
     {
         const string prefix = "older_";
-        foreach (var migration in OxbowSchema.GetMigrations(0, OxbowSchema.LatestVersion - 1, tablePrefix: prefix))
-        {
-            await database.ExecuteAsOwnerAsync(migration.Sql);
-        }
-
-        for (var version = 1; version < OxbowSchema.LatestVersion; version++)
-        {
-            await database.ExecuteSerializedAsOwnerAsync(OxbowSchema.GetGrants(PostgresFixture.AppRole, version, tablePrefix: prefix));
-        }
+        await InstallAsync(prefix, OxbowSchema.RequiredVersion - 1);
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             TestApp.StartAsync(database, prefix, register: b => b.AddWorker<RecordArgs, RecordWorker>()));
         Assert.Contains(
-            $"OxbowSchema.GetMigrations({OxbowSchema.LatestVersion - 1}, {OxbowSchema.LatestVersion})",
+            $"OxbowSchema.GetMigrations({OxbowSchema.RequiredVersion - 1}, {OxbowSchema.LatestVersion})",
             ex.Message,
             StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_node_runs_on_version_3_warns_and_keeps_running_as_version_4_is_applied_live()
+    {
+        const string prefix = "live_v4_";
+        await InstallAsync(prefix, 3);
+        var logs = new CapturingLoggerProvider();
+        await using var app = await TestApp.StartAsync(database, prefix, o =>
+        {
+            o.Queues["default"] = new QueueOptions();
+            o.FetchPollInterval = TimeSpan.FromMinutes(10);
+        }, b =>
+        {
+            b.AddWorker<RecordArgs, RecordWorker>();
+            b.Services.AddSingleton<ILoggerProvider>(logs);
+        });
+        Assert.Contains(logs.Messages, m => m.Contains("at version 3", StringComparison.Ordinal)
+            && m.Contains("OxbowSchema.GetMigrations(3, 4)", StringComparison.Ordinal));
+        var before = await app.Client.InsertAsync(new RecordArgs("before"));
+        await app.Recorder.WaitStartedAsync(before.Job.Id);
+
+        await MigrateAsync(prefix, 3, 4);
+        await database.ExecuteSerializedAsOwnerAsync(
+            $"GRANT EXECUTE ON FUNCTION public.{prefix}job_insert(text, jsonb, integer, text, integer, timestamptz, text[], jsonb, text) TO {PostgresFixture.AppRole}");
+        long id;
+        await using (var connection = await app.DataSource.OpenConnectionAsync())
+        await using (var insert = new NpgsqlCommand($$"""SELECT public.{{prefix}}job_insert('record', '{"value": "sql"}', 3)""", connection))
+        {
+            id = (long)(await insert.ExecuteScalarAsync())!;
+        }
+
+        await app.Recorder.WaitStartedAsync(id);
+    }
+
+    private async Task InstallAsync(string prefix, int version)
+    {
+        await MigrateAsync(prefix, 0, version);
+        for (var v = 1; v <= version; v++)
+        {
+            await database.ExecuteSerializedAsOwnerAsync(OxbowSchema.GetGrants(PostgresFixture.AppRole, v, tablePrefix: prefix));
+        }
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider, ILogger
+    {
+        public ConcurrentQueue<string> Messages { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Messages.Enqueue(formatter(state, exception));
+
+        public void Dispose()
+        {
+        }
     }
 
     private async Task<int> MarkerAsync(string prefix) =>

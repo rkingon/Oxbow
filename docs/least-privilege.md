@@ -28,6 +28,31 @@ LISTEN and NOTIFY need no grant. Postgres checks no permission on NOTIFY, so Oxb
 connect but can't update a job or queue row, such as an application role with none of these grants, can't cancel the
 job or pause the queue by sending one. The runtime role above can update every job and queue, so it can.
 
+## SQL functions
+
+Schema version 4's [`job_insert`](transactional-enqueue.md#from-sql), [`job_cancel` and
+`job_retry`](managing-jobs.md#from-sql) are for your SQL; Oxbow's runtime never calls them, so `GetGrants` doesn't grant
+them. The migration revokes `EXECUTE` from `PUBLIC`. Grant it to the roles whose SQL calls them:
+
+```sql
+GRANT EXECUTE ON FUNCTION
+    public.oxbow_job_insert(text, jsonb, integer, text, integer, timestamptz, text[], jsonb, text),
+    public.oxbow_job_cancel(bigint),
+    public.oxbow_job_retry(bigint)
+TO app_role;
+```
+
+- **They run as their caller** (`SECURITY INVOKER`), so `EXECUTE` gives a role nothing it didn't have: it still needs
+  `INSERT` on the columns the insert names (`args, kind, max_attempts, metadata, priority, queue, scheduled_at, state,
+  tags, partition_key`), `SELECT` on the rows it inserts and `USAGE` on `oxbow_job_id_seq` to insert, and `SELECT` and
+  `UPDATE` on the jobs it cancels or retries. Row-level security policies and triggers on `oxbow_job` apply as to any
+  insert or update of that role.
+- **From a `SECURITY DEFINER` function**, they run as that function's owner. Owned by the role that owns Oxbow's tables,
+  it needs no grant at all, and the roles calling it need `EXECUTE` on it alone.
+- **`search_path` is pinned** to `pg_catalog, pg_temp` for their duration, and every object they name is
+  schema-qualified, so a caller's `search_path` can't redirect them. A trigger function on `oxbow_job` runs with that
+  path too: qualify its names, or give it a `SET search_path` of its own.
+
 ## What Oxbow assumes about your session
 
 Nothing. Every identifier is schema-qualified, so `search_path` doesn't matter. Oxbow never calls `SET` or

@@ -69,6 +69,128 @@ public sealed class InsertNotifyTests(PostgresFixture database)
         await app.Recorder.WaitStartedAsync(committed.Job.Id);
     }
 
+    // A unique insert that meets an available job locks that job's row until it commits, and a fetch meanwhile (SKIP
+    // LOCKED) passes it over. The job's own wake-up is spent, so the duplicate's commit must wake its queue.
+    [Fact]
+    public async Task A_duplicate_committed_after_a_fetch_skipped_its_job_wakes_that_jobs_queue()
+    {
+        var prefix = await database.CreateSchemaAsync();
+        await using var app = await CreateDuplicateAppAsync(prefix);
+        await using var listener = await Listener.StartAsync(database, prefix);
+        var (existing, sentinel) = await SeedDuplicateAsync(app);
+        await listener.CollectAsync();
+
+        await using var connection = await app.DataSource.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        // Not unique by queue, so it meets the job in "a" whatever queue it asks for.
+        var duplicate = await app.Client.InsertAsync(connection, transaction, new RecordArgs("unique"), UniqueIn("b"));
+        Assert.True(duplicate.UniqueSkippedAsDuplicate);
+
+        await app.Host.StartAsync();
+        await app.Recorder.WaitStartedAsync(sentinel);
+        await transaction.CommitAsync();
+
+        await app.Recorder.WaitStartedAsync(existing);
+        Assert.Equal(new[] { "a" }, listener.Wakes(await listener.CollectAsync()));
+    }
+
+    [Fact]
+    public async Task A_periodic_run_that_met_a_job_a_fetch_skipped_wakes_that_jobs_queue()
+    {
+        var prefix = await database.CreateSchemaAsync();
+        await using var app = await CreateDuplicateAppAsync(prefix, o =>
+            o.AddPeriodicJob(PeriodicSchedule.Every(TimeSpan.FromHours(1)), () => new RecordArgs("unique"), UniqueIn("a"), runOnStart: true));
+        var (existing, sentinel) = await SeedDuplicateAsync(app);
+
+        // Holds the job's row as the periodic run's insert would, so the startup fetch passes it over; the run then waits
+        // on it and meets the job once it's released, which wakes nothing.
+        await using var holder = new Npgsql.NpgsqlConnection(database.OwnerConnectionString);
+        await holder.OpenAsync();
+        await using (var transaction = await holder.BeginTransactionAsync())
+        {
+            await using (var hold = new Npgsql.NpgsqlCommand($"SELECT 1 FROM public.{prefix}job WHERE id = {existing} FOR UPDATE", holder, transaction))
+            {
+                await hold.ExecuteNonQueryAsync();
+            }
+
+            await app.Host.StartAsync();
+            await app.Recorder.WaitStartedAsync(sentinel);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (await database.ScalarAsOwnerAsync<long>(
+                $"SELECT count(*) FROM pg_stat_activity WHERE {holder.ProcessID} = ANY(pg_blocking_pids(pid))") == 0)
+            {
+                await Task.Delay(20, timeout.Token);
+            }
+
+            await transaction.RollbackAsync();
+        }
+
+        await app.Recorder.WaitStartedAsync(existing);
+    }
+
+    [Fact]
+    public async Task A_batch_callback_that_met_an_available_job_wakes_its_queue()
+    {
+        var prefix = await database.CreateSchemaAsync();
+        await using var app = await TestApp.StartAsync(database, prefix, o => o.Queues["other"] = new QueueOptions(), start: false);
+        await using var listener = await Listener.StartAsync(database, prefix);
+        long existing;
+        long batch;
+        await using (var connection = await app.DataSource.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            existing = (await app.Client.InsertAsync(connection, transaction, new RecordArgs("unique"), UniqueIn("a"))).Job.Id;
+            batch = (await app.Client.InsertBatchAsync(connection, transaction, [], new BatchOptions
+            {
+                OnComplete = new BatchCallback(new RecordArgs("unique"), UniqueIn("a")),
+            })).BatchId;
+            await transaction.CommitAsync();
+        }
+
+        await listener.CollectAsync();
+        await app.Host.StartAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while ((await app.Client.GetBatchAsync(batch))!.FinalizedAt is null)
+        {
+            await Task.Delay(50, timeout.Token);
+        }
+
+        Assert.Equal(existing, (await app.Client.GetBatchAsync(batch))!.OnCompleteJobId);
+        Assert.Equal(new[] { "a" }, listener.Wakes(await listener.CollectAsync()));
+    }
+
+    private static InsertOptions UniqueIn(string queue) => new() { Queue = queue, Unique = new UniqueOptions { ByArgs = true } };
+
+    private Task<TestApp> CreateDuplicateAppAsync(string prefix, Action<OxbowOptions>? configure = null) =>
+        TestApp.StartAsync(
+            database,
+            prefix,
+            o =>
+            {
+                o.Queues["a"] = new QueueOptions { MaxWorkers = 3 };
+                o.FetchPollInterval = TimeSpan.FromMinutes(10);
+                configure?.Invoke(o);
+            },
+            b => b.AddWorker<BlockArgs, BlockWorker>().AddWorker<RecordArgs, RecordWorker>(),
+            start: false);
+
+    /// <summary>
+    /// An available unique job and a sentinel that blocks, in one transaction committed before the host listens, so
+    /// neither leaves a wake-up pending: the sentinel starting shows the queue fetched, and nothing else wakes it.
+    /// </summary>
+    private static async Task<(long Existing, long Sentinel)> SeedDuplicateAsync(TestApp app)
+    {
+        await using var connection = await app.DataSource.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        var seeded = await app.Client.InsertManyAsync(connection, transaction,
+        [
+            new InsertManyItem(new RecordArgs("unique"), UniqueIn("a")),
+            new InsertManyItem(new BlockArgs(), new InsertOptions { Queue = "a" }),
+        ]);
+        await transaction.CommitAsync();
+        return (seeded[0].Job.Id, seeded[1].Job.Id);
+    }
+
     private Task<TestApp> CreateAsync(string prefix, InsertGate? gate = null) =>
         TestApp.StartAsync(
             database,

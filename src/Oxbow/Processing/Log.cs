@@ -64,6 +64,9 @@ internal static partial class Log
     [LoggerMessage(20, LogLevel.Warning, "A cancellation callback threw for job {JobId}.")]
     public static partial void JobCancelCallbackFailed(ILogger logger, Exception exception, long jobId);
 
+    [LoggerMessage(21, LogLevel.Warning, "Oxbow's schema in '{Schema}' with prefix '{Prefix}' is at version {Version}, which this release runs on, but not at {Latest}: SQL callers have no {Prefix}job_insert, {Prefix}job_cancel or {Prefix}job_retry until OxbowSchema.GetMigrations({Version}, {Latest}) is applied.")]
+    public static partial void SchemaBehind(ILogger logger, string schema, string prefix, int version, int latest);
+
     [LoggerMessage(40, LogLevel.Error, "Finishing batch {BatchId} failed; retrying on the next pass.")]
     public static partial void BatchFinishFailed(ILogger logger, Exception exception, long batchId);
 
