@@ -14,6 +14,7 @@ bump: patch
   process sent at most one wake-up per queue per fetch cooldown, decided as each job was inserted rather than as it
   committed, so a job that committed after the queue's fetch, or right after a rolled-back insert, had no wake-up of
   its own. Inserts in your transaction (passed, ambient or EF Core) now always notify, and inserts in Oxbow's own
-  transactions that are held back send a trailing NOTIFY once they commit. On your connection without a transaction,
-  the insert and its NOTIFY are two commands, so a crash or cancellation between them still leaves the job to the poll
-  ([transactional enqueue](docs/transactional-enqueue.md)).
+  transactions that are held back send a trailing NOTIFY once they commit. A job still waits for the poll if its
+  wake-up can't be sent: on your connection without a transaction, the insert and its NOTIFY are two commands, so a
+  crash or cancellation between them ([transactional enqueue](docs/transactional-enqueue.md)); in Oxbow's own
+  transaction, a trailing NOTIFY that fails, or a process that exits before sending it.

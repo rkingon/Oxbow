@@ -77,7 +77,7 @@ public sealed class InsertNotifyTests(PostgresFixture database)
             {
                 o.Queues["default"] = new QueueOptions { MaxWorkers = 3 };
                 o.FetchPollInterval = TimeSpan.FromMinutes(10);
-                o.FetchCooldown = TimeSpan.FromSeconds(2);
+                o.FetchCooldown = TimeSpan.FromSeconds(5);
             },
             b =>
             {

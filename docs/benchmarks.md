@@ -35,7 +35,7 @@ The drain time includes starting the host.
 - **Postgres commits transactions that NOTIFY one at a time**, holding a global lock through the WAL flush.
   Every insert in a caller's transaction notifies, so concurrent ones contend for that lock; putting many jobs in one
   transaction (`InsertManyAsync`) avoids it. Oxbow's own transactions coalesce their NOTIFYs per queue
-  ([design](design.md#inserting), step 6), so `IOxbowClient.InsertAsync` without a connection doesn't contend.
+  ([design](design.md#inserting), step 6), so inserts that open their own transaction contend far less.
 - Completions are batched (up to 5,000 per write, every 50 ms), so finishing a job costs no round trip of its own.
 - `InsertManyAsync` is one `INSERT … SELECT FROM unnest(…)` statement, with unique-job support and rows returned.
   `InsertManyFastAsync` uses binary COPY: about 30% faster and a quarter of the allocations, but it returns only a

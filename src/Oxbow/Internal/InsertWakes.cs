@@ -6,9 +6,9 @@ using Oxbow.Processing;
 namespace Oxbow.Internal;
 
 /// <summary>
-/// Coalesces the insert NOTIFYs of Oxbow's own transactions to one per queue per fetch cooldown, because each NOTIFY
-/// takes a global lock at commit that serializes concurrent committers. An insert whose NOTIFY was held back
-/// gets a trailing one sent after it commits, so no committed job is left to the poll.
+/// Coalesces the insert NOTIFYs of Oxbow's own transactions to about one per queue per fetch cooldown, because each
+/// NOTIFY takes a global lock at commit that serializes concurrent committers. An insert whose NOTIFY was held back
+/// gets a trailing one sent after it commits, so its job isn't left to the poll.
 /// </summary>
 internal sealed class InsertWakes(OxbowRuntime runtime, TimeProvider timeProvider, ILogger logger)
 {
