@@ -5,7 +5,9 @@ All notable changes to this project are documented here. The format follows
 
 ## 1.2.2 (2026-12-28)
 
-TODO(keybump): what this release is.
+A committed insert wakes its queue, so a queued job no longer sometimes waits a second for the poll. Inserts in your
+transaction always notify, and Oxbow's own transactions still coalesce, sending a trailing NOTIFY for any insert they
+held back. The database schema is unchanged.
 
 **Upgrading:**
 
