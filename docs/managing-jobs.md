@@ -121,16 +121,16 @@ the client's notifications in the caller's transaction, delivered when it commit
 | `'waiting'` | It wasn't running: it's cancelled now. |
 | `'running'` | Its cancel is requested, and the producer working it cancels the attempt, as from `CancelAsync`. |
 | `'finished'` | Already cancelled, completed or discarded: left as it was, nothing sent. |
-| `NULL` | No such job. |
+| `NULL` | No such job, or a `BEFORE UPDATE` trigger skipped the change. |
 
 | `{prefix}job_retry(job_id bigint)` | |
 |---|---|
 | `'retried'` | Available now, with one more attempt if it was out of them, and its queue woken. A sequence job that had ended rejoins its sequence. |
 | `'running'` | Running: left alone. |
-| `'waiting'` | Already available and due: left alone. |
+| `'waiting'` | Already available and due: left alone, but its queue woken, since it's locked until the caller commits. |
 | `'duplicate'` | Another live job holds its unique key: left as it was, where `RetryAsync` throws. |
 | `'spent'` | At 32767 attempts, the most the column holds: left as it was. |
-| `NULL` | No such job. |
+| `NULL` | No such job, or a `BEFORE UPDATE` trigger skipped the change. |
 
 ```sql
 CREATE FUNCTION app.cancel_order_charge(p_order bigint) RETURNS text
@@ -146,6 +146,7 @@ BEGIN
 END $$;
 ```
 
-They run with the caller's privileges and row-level security, as `job_insert` does
+A trigger's changes hold: the queue woken is the one stored. They run with the caller's privileges and row-level
+security, as `job_insert` does
 ([least privilege](least-privilege.md#sql-functions)). A job cancelled or retried in a sequence asks the leader to
 promote its sequence once the transaction commits, where `CancelAsync` and `RetryAsync` promote it themselves.

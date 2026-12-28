@@ -73,7 +73,7 @@ END
 $$;
 
 -- What the job was: 'waiting' (now cancelled), 'running' (its producer cancels the attempt), 'finished' (left as it
--- was), or NULL for no such job.
+-- was), or NULL for no such job, or one whose change a trigger skipped.
 CREATE FUNCTION {{schema}}.{{prefix}}job_cancel(job_id bigint)
 RETURNS text
 LANGUAGE plpgsql
@@ -81,6 +81,7 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     found_job record;
+    cancelled_queue text;
 BEGIN
     SELECT j.state::text AS state, j.finalized_at, j.queue, j.sequence_key INTO found_job
     FROM {{schema}}.{{prefix}}job AS j
@@ -93,13 +94,19 @@ BEGIN
         RETURN 'finished';
     END IF;
 
-    PERFORM pg_notify('{{schema}}.{{prefix}}control',
-        json_build_object('action', 'cancel', 'job_id', job_id, 'queue', found_job.queue)::text);
     UPDATE {{schema}}.{{prefix}}job AS j
     SET state = CASE WHEN j.state = 'running' THEN j.state ELSE 'cancelled' END,
         finalized_at = CASE WHEN j.state = 'running' THEN j.finalized_at ELSE now() END,
         metadata = jsonb_set(j.metadata, '{cancel_attempted_at}', to_jsonb(now()), true)
-    WHERE j.id = job_id;
+    WHERE j.id = job_id
+    RETURNING j.queue INTO cancelled_queue;
+    -- A trigger skipped the change.
+    IF cancelled_queue IS NULL THEN
+        RETURN NULL;
+    END IF;
+
+    PERFORM pg_notify('{{schema}}.{{prefix}}control',
+        json_build_object('action', 'cancel', 'job_id', job_id, 'queue', cancelled_queue)::text);
     IF found_job.state = 'running' THEN
         RETURN 'running';
     END IF;
@@ -113,7 +120,8 @@ END
 $$;
 
 -- 'retried', or why not: 'running', 'waiting' (available and due already), 'duplicate' (another live job holds its
--- unique key, where the client throws), 'spent' (at the smallint ceiling of attempts), or NULL for no such job.
+-- unique key, where the client throws), 'spent' (at the smallint ceiling of attempts), or NULL for no such job, or one
+-- whose change a trigger skipped.
 CREATE FUNCTION {{schema}}.{{prefix}}job_retry(job_id bigint)
 RETURNS text
 LANGUAGE plpgsql
@@ -122,6 +130,7 @@ AS $$
 DECLARE
     found_job record;
     retried_state text;
+    retried_queue text;
     conflict text;
 BEGIN
     SELECT j.state::text AS state, j.scheduled_at, j.attempt, j.queue, j.sequence_key INTO found_job
@@ -133,6 +142,10 @@ BEGIN
     END IF;
     IF found_job.state = 'running' THEN
         RETURN 'running';
+    END IF;
+    -- An available job left as it is stays locked until the caller commits, and a fetch meanwhile skips it.
+    IF found_job.state = 'available' AND (found_job.scheduled_at < now() OR found_job.attempt >= 32767) THEN
+        PERFORM pg_notify('{{schema}}.{{prefix}}insert', json_build_object('queue', found_job.queue)::text);
     END IF;
     IF found_job.state = 'available' AND found_job.scheduled_at < now() THEN
         RETURN 'waiting';
@@ -154,7 +167,7 @@ BEGIN
             metadata = j.metadata - 'cancel_attempted_at',
             scheduled_at = now()
         WHERE j.id = job_id
-        RETURNING j.state::text INTO retried_state;
+        RETURNING j.state::text, j.queue INTO retried_state, retried_queue;
     EXCEPTION WHEN unique_violation THEN
         GET STACKED DIAGNOSTICS conflict = CONSTRAINT_NAME;
         -- Postgres truncates identifiers to 63 bytes; prefixes are ASCII.
@@ -164,9 +177,13 @@ BEGIN
         RAISE;
     END;
 
+    -- What was stored, which a trigger may have changed, or skipped.
+    IF retried_state IS NULL THEN
+        RETURN NULL;
+    END IF;
     IF retried_state = 'available' THEN
-        PERFORM pg_notify('{{schema}}.{{prefix}}insert', json_build_object('queue', found_job.queue)::text);
-    ELSE
+        PERFORM pg_notify('{{schema}}.{{prefix}}insert', json_build_object('queue', retried_queue)::text);
+    ELSIF retried_state = 'pending' THEN
         PERFORM pg_notify('{{schema}}.{{prefix}}sequence', found_job.sequence_key);
     END IF;
     RETURN 'retried';

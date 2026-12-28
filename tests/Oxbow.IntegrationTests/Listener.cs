@@ -76,6 +76,16 @@ public sealed class Listener : IAsyncDisposable
         }
     }
 
+    /// <summary>Waits for a wake-up of <paramref name="queue"/>, for one sent after a change others can already see.</summary>
+    public async Task WaitForWakeAsync(string queue)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (!Wakes(await CollectAsync()).Contains(queue))
+        {
+            await Task.Delay(50, timeout.Token);
+        }
+    }
+
     /// <summary>The queues named by insert wake-ups among <paramref name="notifications"/>.</summary>
     public IReadOnlyList<string> Wakes(IEnumerable<Notification> notifications) =>
         [.. notifications.Where(n => n.Channel == Sql.InsertChannel).Select(n => JsonDocument.Parse(n.Payload).RootElement.GetProperty("queue").GetString()!)];

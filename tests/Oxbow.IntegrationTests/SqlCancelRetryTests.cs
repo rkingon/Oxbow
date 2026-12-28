@@ -180,7 +180,8 @@ public sealed class SqlCancelRetryTests(PostgresFixture database)
         var function = (await app.Client.GetAsync(b))!;
         Assert.Equal(Comparable(client), Comparable(function));
         Assert.Equal(Normalized(clientSent, a), Normalized(functionSent, b));
-        Assert.Equal(outcome is "retried" ? new[] { "default" } : [], listener.Wakes(functionSent));
+        // A job left available was held locked, so it's woken too.
+        Assert.Equal(outcome is "retried" or "waiting" ? new[] { "default" } : [], listener.Wakes(functionSent));
     }
 
     [Fact]
@@ -287,10 +288,8 @@ public sealed class SqlCancelRetryTests(PostgresFixture database)
         {
             o.Queues["default"] = new QueueOptions();
             o.FetchPollInterval = TimeSpan.FromMinutes(10);
-        }, b => b.AddWorker<RecordArgs, RecordWorker>());
-        var first = await InTransactionAsync(app, (c, t) => app.Client.InsertAsync(c, t, new RecordArgs("first")));
-        await app.Recorder.WaitStartedAsync(first.Job.Id);
-        await app.WaitForStateAsync(first.Job.Id, JobState.Completed);
+        }, b => b.AddWorker<RecordArgs, RecordWorker>().AddWorker<BlockArgs, BlockWorker>());
+        await StartSentinelAsync(app);
 
         var sql = await SeedAsync(app, "discarded");
         await CallAsync(app, $"SELECT public.{prefix}job_retry({sql})");
@@ -331,11 +330,40 @@ public sealed class SqlCancelRetryTests(PostgresFixture database)
         Assert.Equal(JobState.Pending, (await app.Client.GetAsync(sibling.Id))!.State);
     }
 
+    [Fact]
+    public async Task Wakes_the_queue_a_trigger_stored_and_reports_a_change_a_trigger_skipped_as_none()
+    {
+        var prefix = await database.CreateSchemaAsync(sqlFunctions: true);
+        await using var app = await TestApp.StartAsync(database, prefix, start: false);
+        var (rerouted, frozenRetry, frozenCancel) = (await SeedAsync(app, "discarded"), await SeedAsync(app, "discarded"), await SeedAsync(app, "available"));
+        await database.ExecuteAsOwnerAsync($$"""
+            UPDATE public.{{prefix}}job SET kind = 'frozen' WHERE id IN ({{frozenRetry}}, {{frozenCancel}});
+            CREATE FUNCTION public.{{prefix}}route() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF OLD.kind = 'frozen' THEN
+                    RETURN NULL;
+                END IF;
+                NEW.queue := 'rerouted';
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER route BEFORE UPDATE ON public.{{prefix}}job FOR EACH ROW EXECUTE FUNCTION public.{{prefix}}route();
+            """);
+        await using var listener = await Listener.StartAsync(database, prefix);
+
+        Assert.Equal("retried", await CallAsync(app, $"SELECT public.{prefix}job_retry({rerouted})"));
+        Assert.Equal(new[] { "rerouted" }, listener.Wakes(await listener.CollectAsync()));
+
+        Assert.Null(await CallAsync(app, $"SELECT public.{prefix}job_retry({frozenRetry})"));
+        Assert.Null(await CallAsync(app, $"SELECT public.{prefix}job_cancel({frozenCancel})"));
+        Assert.Empty(await listener.CollectAsync());
+    }
+
     /// <summary>A job in <paramref name="state"/>, put there by the owner so nothing is notified.</summary>
     private async Task<long> SeedAsync(TestApp app, string state)
     {
         var id = await database.ScalarAsOwnerAsync<long>($$"""
-            INSERT INTO public.{{app.Prefix}}job (args, kind, max_attempts, queue) VALUES ('{"value": "seed"}', 'record', 3, 'default') RETURNING id
+            INSERT INTO public.{{app.Prefix}}job (args, kind, max_attempts, queue, priority, tags, metadata, partition_key)
+            VALUES ('{"value": "seed"}', 'record', 3, 'default', 2, '{keep-me}', '{"keep": [1]}', 'p1') RETURNING id
             """);
         var set = state switch
         {
@@ -345,8 +373,8 @@ public sealed class SqlCancelRetryTests(PostgresFixture database)
             "retryable" => "state = 'retryable', attempt = 1, attempted_at = now(), scheduled_at = now() + interval '1 hour'",
             "running" => "state = 'running', attempt = 1, attempted_at = now(), attempted_by = '{node}'",
             "completed" => "state = 'completed', attempt = 1, attempted_at = now(), finalized_at = now()",
-            "discarded" => "state = 'discarded', attempt = 3, attempted_at = now(), finalized_at = now()",
-            "cancelled" => "state = 'cancelled', finalized_at = now(), metadata = '{\"cancel_attempted_at\": \"2026-01-01T00:00:00Z\"}'",
+            "discarded" => "state = 'discarded', attempt = 3, attempted_at = now(), finalized_at = now(), attempted_by = '{node}', errors = ARRAY['{\"attempt\": 3, \"error\": \"boom\", \"at\": \"2026-01-01T00:00:00Z\"}'::jsonb]",
+            "cancelled" => "state = 'cancelled', finalized_at = now(), metadata = metadata || '{\"cancel_attempted_at\": \"2026-01-01T00:00:00Z\"}'",
             _ => throw new ArgumentOutOfRangeException(nameof(state)),
         };
         await database.ExecuteAsOwnerAsync($"UPDATE public.{app.Prefix}job SET {set} WHERE id = {id}");
@@ -391,16 +419,35 @@ public sealed class SqlCancelRetryTests(PostgresFixture database)
         return await command.ExecuteScalarAsync() as string;
     }
 
-    private static object Comparable(JobRow row) => new
+    /// <summary>The whole row but its id and times, which twins can't share; times only as set or not.</summary>
+    private static object Comparable(JobRow row)
     {
-        row.State,
-        row.Attempt,
-        row.MaxAttempts,
-        Finalized = row.FinalizedAt is not null,
-        CancelMarked = row.Metadata.TryGetProperty("cancel_attempted_at", out _),
-        DueNow = row.ScheduledAt <= DateTimeOffset.UtcNow.AddSeconds(5) && row.ScheduledAt >= DateTimeOffset.UtcNow.AddSeconds(-30),
-        row.Queue,
-    };
+        var metadata = System.Text.Json.Nodes.JsonNode.Parse(row.Metadata.GetRawText())!.AsObject();
+        if (metadata.ContainsKey("cancel_attempted_at"))
+        {
+            metadata["cancel_attempted_at"] = "set";
+        }
+
+        return new
+        {
+            row.State,
+            row.Attempt,
+            row.MaxAttempts,
+            Attempted = row.AttemptedAt is not null,
+            AttemptedBy = string.Join(",", row.AttemptedBy),
+            Finalized = row.FinalizedAt is not null,
+            DueNow = row.ScheduledAt <= DateTimeOffset.UtcNow.AddSeconds(5) && row.ScheduledAt >= DateTimeOffset.UtcNow.AddSeconds(-30),
+            row.Priority,
+            Args = row.Args.GetRawText(),
+            Errors = string.Join(",", row.Errors.Select(e => e.Error)),
+            row.Kind,
+            Metadata = metadata.ToJsonString(),
+            row.Queue,
+            Tags = string.Join(",", row.Tags),
+            row.SequenceKey,
+            row.PartitionKey,
+        };
+    }
 
     /// <summary>The notifications with the job's own id replaced, so twins' can be compared.</summary>
     private static string[] Normalized(IEnumerable<Listener.Notification> notifications, long id) =>

@@ -156,7 +156,9 @@ public sealed class InsertNotifyTests(PostgresFixture database)
         }
 
         Assert.Equal(existing, (await app.Client.GetBatchAsync(batch))!.OnCompleteJobId);
-        Assert.Equal(new[] { "a" }, listener.Wakes(await listener.CollectAsync()));
+
+        // Sent after the finish commits, so it may not have been yet.
+        await listener.WaitForWakeAsync("a");
     }
 
     private static InsertOptions UniqueIn(string queue) => new() { Queue = queue, Unique = new UniqueOptions { ByArgs = true } };

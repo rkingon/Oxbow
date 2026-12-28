@@ -86,11 +86,8 @@ public sealed class SqlInsertTests(PostgresFixture database)
         {
             o.Queues["default"] = new QueueOptions();
             o.FetchPollInterval = TimeSpan.FromMinutes(10);
-        }, b => b.AddWorker<RecordArgs, RecordWorker>());
-
-        // Started once the producer has made its first fetch, so only the function's wake-up can start the next job.
-        var first = await InTransactionAsync(app, (c, t) => app.Client.InsertAsync(c, t, new RecordArgs("first")));
-        await app.Recorder.WaitStartedAsync(first.Job.Id);
+        }, b => b.AddWorker<RecordArgs, RecordWorker>().AddWorker<BlockArgs, BlockWorker>());
+        await StartSentinelAsync(app);
 
         var id = await InTransactionAsync(app, (c, t) => ScalarAsync(c, t, $$"""SELECT public.{{prefix}}job_insert('record', '{"value": "sql"}', 25)"""));
         await app.Recorder.WaitStartedAsync(id);
@@ -242,9 +239,8 @@ public sealed class SqlInsertTests(PostgresFixture database)
         {
             o.Queues["default"] = new QueueOptions();
             o.FetchPollInterval = TimeSpan.FromMinutes(10);
-        }, b => b.AddWorker<RecordArgs, RecordWorker>());
-        var first = await InTransactionAsync(app, (c, t) => app.Client.InsertAsync(c, t, new RecordArgs("first")));
-        await app.Recorder.WaitStartedAsync(first.Job.Id);
+        }, b => b.AddWorker<RecordArgs, RecordWorker>().AddWorker<BlockArgs, BlockWorker>());
+        await StartSentinelAsync(app);
 
         long id;
         await using (var tenant = new NpgsqlConnection(database.TenantConnectionString))
@@ -333,6 +329,16 @@ public sealed class SqlInsertTests(PostgresFixture database)
 
     private static NpgsqlParameter Timestamp(string name, DateTimeOffset? value) =>
         new(name, NpgsqlTypes.NpgsqlDbType.TimestampTz) { Value = value is { } at ? at.UtcDateTime : DBNull.Value };
+
+    /// <summary>
+    /// Starts a job that never finishes, once the producer's first fetch has run: with no completion to trigger another,
+    /// only a wake-up starts the next job.
+    /// </summary>
+    internal static async Task StartSentinelAsync(TestApp app)
+    {
+        var sentinel = await InTransactionAsync(app, (c, t) => app.Client.InsertAsync(c, t, new BlockArgs()));
+        await app.Recorder.WaitStartedAsync(sentinel.Job.Id);
+    }
 
     internal static async Task<T> InTransactionAsync<T>(TestApp app, Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> action)
     {

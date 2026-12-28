@@ -379,8 +379,14 @@ internal sealed class OxbowSql
                   AND locked.attempt < 32767
                 RETURNING {Columns("j")}
             ),
+            -- An available job left as it is was locked, so a fetch meanwhile skipped it.
             notified AS (
-                SELECT pg_notify(@insert_channel, json_build_object('queue', queue)::text) FROM updated WHERE state = 'available'
+                SELECT pg_notify(@insert_channel, json_build_object('queue', queue)::text)
+                FROM (
+                    SELECT queue FROM updated WHERE state = 'available'
+                    UNION ALL
+                    SELECT queue FROM locked WHERE state = 'available' AND NOT EXISTS (SELECT 1 FROM updated)
+                ) AS woken
             )
             -- Referenced so the NOTIFY runs; an unreferenced CTE is never evaluated.
             SELECT * FROM updated WHERE (SELECT count(*) FROM notified) >= 0
