@@ -101,4 +101,8 @@ internal static partial class Log
 
     [LoggerMessage(82, LogLevel.Warning, "Job {JobId}'s row was still locked at shutdown, so its outcome isn't written; the rescuer will pick it up.")]
     public static partial void AttemptOutcomeLeftForRescue(ILogger logger, long jobId);
+
+    // 90–99: inserts.
+    [LoggerMessage(90, LogLevel.Warning, "Sending the trailing insert notification for queue '{Queue}' failed; its jobs wait for the queue's poll.")]
+    public static partial void TrailingNotifyFailed(ILogger logger, Exception exception, string queue);
 }
